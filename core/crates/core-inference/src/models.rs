@@ -177,6 +177,18 @@ impl ModelDownloader {
     where
         F: FnMut(u64, u64) + Send,
     {
+        // `filename` must stay inside `models_dir`: reject separators / `..` / absolute paths.
+        let is_plain_name = !filename.is_empty()
+            && Path::new(filename).file_name().and_then(|n| n.to_str()) == Some(filename);
+        if !is_plain_name {
+            return Err(InferenceError::Unavailable(format!(
+                "invalid model file name: {filename}"
+            )));
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(InferenceError::Unavailable(format!("unsupported model url: {url}")));
+        }
+
         tokio::fs::create_dir_all(&self.models_dir)
             .await
             .map_err(|e| InferenceError::Unavailable(e.to_string()))?;
@@ -200,6 +212,15 @@ impl ModelDownloader {
             r = req.send() => r?,
         };
         let status = resp.status();
+        if status.as_u16() == 416 && existing_len > 0 {
+            // The `.part` file is already complete (or longer than the remote object), so the
+            // server cannot satisfy the Range. Discard it; the caller's retry starts cleanly
+            // instead of failing with 416 forever.
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(InferenceError::Unavailable(
+                "续传文件与服务器不一致，已清除缓存，请重新下载".to_string(),
+            ));
+        }
         if !status.is_success() && status.as_u16() != 206 {
             let body = resp.text().await.unwrap_or_default();
             return Err(InferenceError::Api {
@@ -250,6 +271,14 @@ impl ModelDownloader {
             .await
             .map_err(|e| InferenceError::Unavailable(e.to_string()))?;
         drop(file);
+
+        // A connection that closes early ends the stream without an error. Never promote a
+        // truncated file to the final name — keep the `.part` so the next attempt resumes.
+        if total_bytes > 0 && downloaded != total_bytes {
+            return Err(InferenceError::Unavailable(format!(
+                "下载不完整（{downloaded}/{total_bytes} 字节），请重试以继续下载"
+            )));
+        }
 
         tokio::fs::rename(&part_path, &final_path)
             .await

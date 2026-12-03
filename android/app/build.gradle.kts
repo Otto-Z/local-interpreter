@@ -68,6 +68,9 @@ android {
             // 必须解压 .so 到 nativeLibraryDir，供 llama.cpp 的 ggml_backend_load_all_from_path
             // 在运行期按当前设备 CPU 特性自动加载最快的 dotprod/fp16/i8mm/sve2 后端。
             useLegacyPackaging = true
+            // GPU 模块编译时链接的是 Khronos ICD Loader，AGP 会把它当依赖一起打包。必须排除：
+            // 包里一旦带了 libOpenCL.so，系统会优先加载它而不是平板自带的高通驱动，GPU 就永远不可用。
+            excludes += "**/libOpenCL.so"
         }
     }
 

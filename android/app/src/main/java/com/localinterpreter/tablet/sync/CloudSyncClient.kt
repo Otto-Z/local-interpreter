@@ -55,10 +55,15 @@ class CloudSyncClient(
                     "请先填写有效的 Google Cloud Run 地址（以 https:// 开头）"
                 }
                 val token = s.cloudSyncToken.trim()
+                // 明文 HTTP 会把同步令牌和全部课堂内容暴露给同一网络上的任何人，只允许用于本机/局域网调试。
+                require(baseUrl.startsWith("https://") || isPrivateHost(baseUrl)) {
+                    "同步地址必须使用 https://（明文 http 仅允许本机或局域网地址）"
+                }
 
                 // 1. Push only locally-authored records updated since lastPushedAt
                 val lastPushedAt = prefs.getLong("last_pushed_at", 0L)
-                val (payload, maxLocalTs) = buildLocalChangeSet(lastPushedAt)
+                val lastGlossaryId = prefs.getLong("last_pushed_glossary_id", 0L)
+                val (payload, maxLocalTs, maxGlossaryId) = buildLocalChangeSet(lastPushedAt, lastGlossaryId)
                 val pushedItems = countItems(payload)
                 var latestCursor = prefs.getLong("last_pulled_cursor", 0L)
 
@@ -74,9 +79,10 @@ class CloudSyncClient(
                             error("上传失败 (${resp.code}): ${body.take(200)}")
                         }
                     }
-                    if (maxLocalTs > lastPushedAt) {
-                        prefs.edit().putLong("last_pushed_at", maxLocalTs).apply()
-                    }
+                    prefs.edit()
+                        .putLong("last_pushed_at", maxOf(maxLocalTs, lastPushedAt))
+                        .putLong("last_pushed_glossary_id", maxOf(maxGlossaryId, lastGlossaryId))
+                        .apply()
                 }
 
                 // 2. Pull remote changes since last server_cursor
@@ -114,9 +120,10 @@ class CloudSyncClient(
 
     // ------------------------------------------------------------------ export local DB -> ChangeSet
 
-    private fun buildLocalChangeSet(sinceMs: Long): Pair<JSONObject, Long> {
+    private fun buildLocalChangeSet(sinceMs: Long, lastGlossaryId: Long): Triple<JSONObject, Long, Long> {
         val now = System.currentTimeMillis()
         var maxTs = sinceMs
+        var maxGlossaryId = lastGlossaryId
         val coursesArr = JSONArray()
         val sessionsArr = JSONArray()
         val segmentsArr = JSONArray()
@@ -146,9 +153,10 @@ class CloudSyncClient(
             }
             for (g in db.listGlossary(c.id)) {
                 if (isRemoteOrigin("glossary", g.id)) continue
-                val gTs = maxOf(c.updatedAt, g.id)
-                if (gTs <= sinceMs && sinceMs > 0L) continue
-                maxTs = maxOf(maxTs, c.updatedAt)
+                // 术语表没有时间戳列：用自增 id 水位识别「上次推送后新增」的术语，
+                // 否则课程本身没改动时，新加的术语永远不会被同步出去。
+                if (g.id <= lastGlossaryId && c.updatedAt <= sinceMs) continue
+                maxGlossaryId = maxOf(maxGlossaryId, g.id)
                 glossaryArr.put(
                     JSONObject()
                         .put("id", localToUuid("glossary", g.id))
@@ -272,7 +280,7 @@ class CloudSyncClient(
             .put("questions", questionsArr)
             .put("bookmarks", bookmarksArr)
             .put("summaries", JSONArray())
-        return obj to maxTs
+        return Triple(obj, maxTs, maxGlossaryId)
     }
 
     // ------------------------------------------------------------------ merge remote ChangeSet -> local DB
@@ -489,6 +497,18 @@ class CloudSyncClient(
         for (i in 0..7) msb = (msb shl 8) or (digest[i].toLong() and 0xff)
         for (i in 8..15) lsb = (lsb shl 8) or (digest[i].toLong() and 0xff)
         return UUID(msb, lsb).toString()
+    }
+
+    /** 回环、局域网（RFC1918 / 链路本地）与 .local 主机名。 */
+    private fun isPrivateHost(url: String): Boolean {
+        val host = runCatching { java.net.URI(url).host }.getOrNull()?.lowercase()?.trim('[', ']') ?: return false
+        if (host == "localhost" || host == "::1" || host.endsWith(".local")) return true
+        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4 || parts.any { it !in 0..255 }) return false
+        return parts[0] == 10 || parts[0] == 127 ||
+            (parts[0] == 192 && parts[1] == 168) ||
+            (parts[0] == 172 && parts[1] in 16..31) ||
+            (parts[0] == 169 && parts[1] == 254)
     }
 
     companion object {

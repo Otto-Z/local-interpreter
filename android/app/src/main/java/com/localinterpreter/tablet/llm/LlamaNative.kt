@@ -1,5 +1,6 @@
 package com.localinterpreter.tablet.llm
 
+import java.io.File
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -13,6 +14,9 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
 
     @Volatile private var closed = false
     private val rwLock = ReentrantReadWriteLock()
+
+    /** 实际放到 GPU 上的层数；0 = 纯 CPU（包括 GPU 初始化失败后自动回退的情况）。 */
+    val gpuLayers: Int = nativeGpuLayers(handle)
 
     fun interface TokenCallback {
         fun onToken(token: String)
@@ -28,6 +32,23 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         val h = handle
         if (closed || h == 0L) return ""
         return generate(h, system, user, maxTokens, temperature, callback)
+    }
+
+    /**
+     * true = 接下来的生成是自动触发的后台任务（课堂要点、自动问答、校对）：只要实时翻译或最终识别
+     * 在跑，它就在两步解码之间原地暂停，把 CPU 让给字幕，之后自动继续。
+     * 生成过程中改回 false 会让正在暂停的后台任务立刻全速跑完（有用户请求在等这个模型时使用）。
+     */
+    fun setBackground(background: Boolean) {
+        // tryLock：模型正在关闭（写锁已被持有）时直接跳过，绝不阻塞调用方（可能是主线程）。
+        val lock = rwLock.readLock()
+        if (!lock.tryLock()) return
+        try {
+            val h = handle
+            if (!closed && h != 0L) setBackground(h, background)
+        } finally {
+            lock.unlock()
+        }
     }
 
     fun cancel() {
@@ -63,6 +84,36 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             backendReady = true
         }
 
+        /** 安装包里带的实验性 OpenCL（Adreno）GPU 模块；要和 CMakeLists.txt 里的 LOCAL_OPENCL_MODULE_NAME 一致。 */
+        private const val OPENCL_MODULE = "libli-gpu-opencl.so"
+
+        /** null = 本进程还没尝试加载 OpenCL；"" = 试过但没有可用 GPU。 */
+        @Volatile
+        private var openClGpu: String? = null
+
+        /** 这个安装包是否编进了 OpenCL GPU 模块（只看文件，不碰 GPU 驱动）。 */
+        fun hasOpenClModule(nativeLibDir: String): Boolean = File(nativeLibDir, OPENCL_MODULE).isFile
+
+        /**
+         * 按需加载 OpenCL GPU 后端（每个进程只试一次），返回 GPU 名称；没有可用 GPU 时返回空串。
+         * 会探测厂商 GPU 驱动，调用前应先用 [GpuGuard] 打上崩溃保护标记。
+         */
+        @Synchronized
+        fun enableOpenCl(nativeLibDir: String, kernelCacheDir: String): String {
+            openClGpu?.let { return it }
+            ensureBackend(nativeLibDir)
+            val name = if (hasOpenClModule(nativeLibDir)) {
+                runCatching { nativeLoadOpenCl(nativeLibDir, kernelCacheDir) }.getOrDefault("")
+            } else {
+                ""
+            }
+            openClGpu = name
+            return name
+        }
+
+        /** 本进程已加载的 OpenCL GPU 名称；还没加载过时返回 null。 */
+        fun openClGpuName(): String? = openClGpu
+
         fun hasGpuBackend(nativeLibDir: String): Boolean {
             return runCatching {
                 ensureBackend(nativeLibDir)
@@ -75,6 +126,14 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
                 ensureBackend(nativeLibDir)
                 nativeBackendSummary()
             }.getOrDefault("CPU")
+        }
+
+        /**
+         * 最终识别排队/进行期间调用：让后台生成暂停 [holdMs] 毫秒（0 = 立即解除）。
+         * 到期自动失效，所以即使漏掉一次解除，助教也不会被永久卡住。
+         */
+        fun holdForeground(holdMs: Long) {
+            runCatching { nativeHoldForeground(holdMs) }
         }
 
         fun load(modelPath: String, contextSize: Int, threads: Int, gpuLayers: Int = 0): LlamaNative? {
@@ -92,6 +151,12 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         private external fun nativeBackendSummary(): String
 
         @JvmStatic
+        private external fun nativeLoadOpenCl(nativeLibDir: String, kernelCacheDir: String): String
+
+        @JvmStatic
+        private external fun nativeGpuLayers(handle: Long): Int
+
+        @JvmStatic
         private external fun create(modelPath: String, nCtx: Int, nThreads: Int, nGpuLayers: Int): Long
 
         @JvmStatic
@@ -103,6 +168,12 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             temperature: Float,
             callback: TokenCallback?,
         ): String
+
+        @JvmStatic
+        private external fun setBackground(handle: Long, background: Boolean)
+
+        @JvmStatic
+        private external fun nativeHoldForeground(holdMs: Long)
 
         @JvmStatic
         private external fun cancel(handle: Long)

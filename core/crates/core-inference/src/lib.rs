@@ -587,41 +587,54 @@ impl LlmClient for OpenAiCompatClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
+        // Buffer raw bytes and only decode complete lines: network chunks can end in the middle of
+        // a multi-byte UTF-8 character, and decoding each chunk separately turned such characters
+        // (i.e. most CJK text) into U+FFFD garbage.
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut raw_accum = String::new();
-        let mut diag_buf = String::new();
         let mut filter = ThinkStreamFilter::new();
+        let mut done = false;
 
-        while let Some(next_item) = tokio::select! {
-            _ = cancel.cancelled() => return Err(InferenceError::Cancelled),
-            item = stream.next() => item,
-        } {
-            let chunk = next_item?;
-            let text = String::from_utf8_lossy(&chunk);
-            if diag_buf.len() < 4096 {
-                let remain = 4096 - diag_buf.len();
-                diag_buf.push_str(&text.chars().take(remain).collect::<String>());
+        let mut handle_line = |raw: &[u8], raw_accum: &mut String, filter: &mut ThinkStreamFilter| -> bool {
+            let line = String::from_utf8_lossy(raw);
+            let Some(payload) = line.trim().strip_prefix("data:") else {
+                return false;
+            };
+            let payload = payload.trim();
+            if payload == "[DONE]" {
+                return true;
             }
-            line_buf.push_str(&text);
-            while let Some(nl) = line_buf.find('\n') {
-                let line = line_buf[..nl].trim().to_string();
-                line_buf.drain(..=nl);
-                if let Some(payload) = line.strip_prefix("data:") {
-                    let payload = payload.trim();
-                    if payload == "[DONE]" {
-                        break;
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
-                        if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
-                            raw_accum.push_str(delta);
-                            let clean = filter.feed(delta);
-                            if !clean.is_empty() {
-                                on_delta(&clean);
-                            }
-                        }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
+                    raw_accum.push_str(delta);
+                    let clean = filter.feed(delta);
+                    if !clean.is_empty() {
+                        on_delta(&clean);
                     }
                 }
             }
+            false
+        };
+
+        while !done {
+            let next_item = tokio::select! {
+                _ = cancel.cancelled() => return Err(InferenceError::Cancelled),
+                item = stream.next() => item,
+            };
+            let Some(next_item) = next_item else { break };
+            let chunk = next_item?;
+            line_buf.extend_from_slice(&chunk);
+            while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = line_buf.drain(..=nl).collect();
+                if handle_line(&line, &mut raw_accum, &mut filter) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        // Some servers omit the trailing newline on the final event.
+        if !done && !line_buf.is_empty() {
+            handle_line(&line_buf, &mut raw_accum, &mut filter);
         }
         let rem = filter.flush();
         if !rem.is_empty() {
@@ -792,5 +805,47 @@ mod tests {
         }
         out2.push_str(&f2.flush());
         assert_eq!(out2, "正文");
+    }
+
+    #[tokio::test]
+    async fn sse_stream_keeps_cjk_characters_split_across_network_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"层归一化\"}}]}\n\n\
+                        data: {\"choices\":[{\"delta\":{\"content\":\"稳定训练\"}}]}"
+                .as_bytes()
+                .to_vec();
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            // Cut in the middle of the 3-byte encoding of "层", and send no trailing newline.
+            let cut = body.iter().position(|&b| b >= 0x80).unwrap() + 1;
+            sock.write_all(&body[..cut]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            sock.write_all(&body[cut..]).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let client = OpenAiCompatClient::new(format!("http://{addr}/v1"), "", "test-model");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen2 = seen.clone();
+        let full = client
+            .stream_complete(
+                &[ChatMessage::user("hi")],
+                &GenerateOptions::default(),
+                CancellationToken::new(),
+                Box::new(move |d| seen2.lock().unwrap().push_str(d)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full, "层归一化稳定训练");
+        assert_eq!(*seen.lock().unwrap(), "层归一化稳定训练");
     }
 }

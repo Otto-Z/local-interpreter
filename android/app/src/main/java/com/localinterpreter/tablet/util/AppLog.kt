@@ -98,7 +98,8 @@ object AppLog {
             appendLine("ABI：${Build.SUPPORTED_ABIS.joinToString(", ")}")
             appendLine(
                 "应用：${pkg?.versionName ?: "?"}（${pkg?.longVersionCode ?: 0}） " +
-                    "cores=${Runtime.getRuntime().availableProcessors()}"
+                    "cores=${Runtime.getRuntime().availableProcessors()} " +
+                    "perfCores=${CpuTopology.info.performanceCores ?: "?"} ${CpuTopology.info.detail}"
             )
             appendLine(
                 "内存：total=${mi.totalMem / 1_048_576}MB avail=${mi.availMem / 1_048_576}MB " +

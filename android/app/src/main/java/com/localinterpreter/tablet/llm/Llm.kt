@@ -3,6 +3,7 @@ package com.localinterpreter.tablet.llm
 import com.localinterpreter.tablet.App
 import com.localinterpreter.tablet.data.SettingsData
 import com.localinterpreter.tablet.util.AppLog
+import com.localinterpreter.tablet.util.CpuTopology
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -258,6 +259,8 @@ private suspend fun <T> runCancellableBlocking(onCancel: () -> Unit, block: () -
         }
     }
 
+private data class ThreadBench(val threads: Int, val firstMs: Long, val totalMs: Long)
+
 class LocalLlm(
     private val path: File,
     private val contextSize: Int,
@@ -268,6 +271,9 @@ class LocalLlm(
     private val mutex = Mutex()
     private val lifecycleLock = Any()
     private val nativeLock = Any()
+    private val priorityLock = Any()
+    // 正在等这个模型的用户主动请求数（受 priorityLock 保护）。
+    private var foregroundWaiters = 0
     @Volatile private var native: LlamaNative? = null
     @Volatile private var closed = false
     @Volatile var loaded = false
@@ -334,6 +340,7 @@ class LocalLlm(
         maxTokens: Int,
         temperature: Float,
         onToken: ((String) -> Unit)? = null,
+        background: Boolean = false,
     ): String {
         if (!ensureLoaded()) {
             throw IllegalStateException("$label 模型加载失败（文件损坏或内存不足）")
@@ -345,12 +352,30 @@ class LocalLlm(
                 // close() 会等待这个锁，避免 native 句柄在生成过程中被释放（use-after-free）。
                 synchronized(nativeLock) {
                     if (closed) throw IllegalStateException("$label 已卸载")
+                    // 与 withForegroundPriority 互斥：已有用户请求在等这个模型时，本次不再让路。
+                    synchronized(priorityLock) { n.setBackground(background && foregroundWaiters == 0) }
                     n.generate(system, user, maxTokens, temperature) { piece ->
                         if (job?.isCancelled == true) n.cancel()
                         onToken?.invoke(piece)
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 用户主动发起的请求在排队等这个模型时用它包住「等锁 + 生成」：
+     * 正在让路暂停的后台生成会立刻改为全速跑完，避免用户的提问被自动要点一直挡在后面。
+     */
+    suspend fun <T> withForegroundPriority(block: suspend () -> T): T {
+        synchronized(priorityLock) {
+            foregroundWaiters++
+            runCatching { native?.setBackground(false) }
+        }
+        try {
+            return block()
+        } finally {
+            synchronized(priorityLock) { foregroundWaiters-- }
         }
     }
 
@@ -960,6 +985,74 @@ class LlmService(private val app: App) {
         if (warmUp) warmUpTranslator()
     }
 
+    /**
+     * 在这台设备上逐个线程数实测「首字 / 整句」耗时，并采用最快的一档。
+     *
+     * big.LITTLE 芯片上线程数并非越多越快（小核会拖后腿，也更容易过热降频），而不同芯片的最优值
+     * 差别很大，所以用实测代替猜测。只应在未上课时调用，全程约半分钟到一分钟。
+     * 中途失败或被取消时恢复原来的线程数。
+     */
+    suspend fun autoTuneThreads(onProgress: (String) -> Unit): String {
+        val s0 = app.settings.value
+        if (s0.llmMode != SettingsData.MODE_BUILTIN) return "当前使用 API 翻译，本地线程数不影响翻译速度。"
+        val original = s0.llmThreads
+        val topo = CpuTopology.info
+        val candidates = CpuTopology.threadCandidates(original)
+        if (candidates.size < 2) return "这台设备的 CPU 核心数太少，没有可比较的线程档位。"
+        val samples = listOf(
+            "今天下午三点我们在大会议室开项目评审会，请把上周的原型带过来。",
+            "这门课的期末成绩由平时作业、课堂展示和闭卷考试三部分组成，分别占百分之三十、二十和五十。",
+        )
+        val rows = mutableListOf<ThreadBench>()
+        var chosen = original
+        try {
+            for ((index, n) in candidates.withIndex()) {
+                onProgress("正在测试 $n 线程（${index + 1}/${candidates.size}），请稍候…")
+                app.settings.update { it.copy(llmThreads = n) }
+                reloadLocalModelsForThreadChange(warmUp = false)
+                // 先跑一句极短的：完成模型加载并让 System Prompt 进入前缀缓存，贴近上课时的真实状态。
+                translate("你好", "zh", "en", maxTokens = 8, temperature = 0.0f, allowEmpty = true)
+                var firstSum = 0L
+                var totalSum = 0L
+                for (text in samples) {
+                    val start = android.os.SystemClock.elapsedRealtime()
+                    val firstAt = java.util.concurrent.atomic.AtomicLong(0L)
+                    translate(text, "zh", "en", maxTokens = 96, temperature = 0.0f) {
+                        firstAt.compareAndSet(0L, android.os.SystemClock.elapsedRealtime())
+                    }
+                    val end = android.os.SystemClock.elapsedRealtime()
+                    firstSum += (firstAt.get().takeIf { it > 0L } ?: end) - start
+                    totalSum += end - start
+                }
+                val row = ThreadBench(n, firstSum / samples.size, totalSum / samples.size)
+                rows += row
+                AppLog.d("LLM", "线程测速 threads=$n 首字=${row.firstMs}ms 整句=${row.totalMs}ms")
+            }
+            val fastest = rows.minOf { it.totalMs }
+            // 差距在 3% 以内时取线程更少的一档：一样快，但更省电、更不容易过热降频。
+            chosen = rows.first { it.totalMs <= fastest * 1.03 }.threads
+        } finally {
+            app.settings.update { it.copy(llmThreads = chosen) }
+            reloadLocalModelsForThreadChange(warmUp = true)
+        }
+        val summary = buildString {
+            append("CPU 共 ${topo.cores} 核")
+            topo.performanceCores?.let { append("，其中性能核 $it 个") }
+            appendLine()
+            rows.forEach { r ->
+                append("${r.threads} 线程：首字 ${r.firstMs}ms · 整句 ${r.totalMs}ms")
+                if (r.threads == chosen) append("  ← 已采用")
+                appendLine()
+            }
+            append(
+                if (chosen != original) "线程数已从 $original 调整为 $chosen。"
+                else "当前的 $original 线程已经是最快的一档。"
+            )
+        }
+        AppLog.d("LLM", "线程自动调优完成 cpu=${topo.detail} ${summary.replace('\n', ' ')}")
+        return summary
+    }
+
     fun warmUpTranslator(glossary: String = "") {
         val s = app.settings.value
         if (s.llmMode != SettingsData.MODE_BUILTIN) return
@@ -1130,11 +1223,16 @@ class LlmService(private val app: App) {
         return clean
     }
 
+    /**
+     * [background] = true：自动触发的后台分析（课堂要点、自动问答）。本地模型会给实时翻译让路，
+     * 所以可能被暂停较久，超时也相应放宽；用户主动发起的提问/回顾保持 false，不受影响。
+     */
     suspend fun analyze(
         system: String,
         prompt: String,
         maxTokens: Int = 360,
         temperature: Float = 0.3f,
+        background: Boolean = false,
         onToken: ((String) -> Unit)? = null,
     ): String? {
         val s = app.settings.value
@@ -1145,7 +1243,12 @@ class LlmService(private val app: App) {
         }
         val started = System.currentTimeMillis()
         // 平板 CPU 生成 400 字左右可能超过两分钟，本地模型给足时间；API 仍按网络超时处理。
-        val timeoutMs = if (s.analysisMode == SettingsData.MODE_API) 120_000L else 240_000L
+        val timeoutMs = when {
+            s.analysisMode == SettingsData.MODE_API -> 120_000L
+            // 后台任务会在字幕翻译期间暂停，暂停时间不应算作「生成太慢」。
+            background -> 600_000L
+            else -> 240_000L
+        }
         val timedOut = AtomicBoolean(false)
         val activeLocal = AtomicReference<LocalLlm?>(null)
         val raw = try {
@@ -1176,13 +1279,17 @@ class LlmService(private val app: App) {
                     } else {
                         val llm = localAssistant() ?: throw RuntimeException(_assistantStatus.value)
                         activeLocal.set(llm)
-                        assistantLock.withLock {
-                            if (!llm.ensureLoaded()) {
-                                throw RuntimeException("助教模型加载失败（文件损坏或内存不足）")
+                        val run: suspend () -> String = {
+                            assistantLock.withLock {
+                                if (!llm.ensureLoaded()) {
+                                    throw RuntimeException("助教模型加载失败（文件损坏或内存不足）")
+                                }
+                                _assistantStatus.value = "${llm.label} 就绪"
+                                llm.generate(system, prompt, maxTokens, temperature, stream, background)
                             }
-                            _assistantStatus.value = "${llm.label} 就绪"
-                            llm.generate(system, prompt, maxTokens, temperature, stream)
                         }
+                        // 用户主动发起的请求：让排在前面、正在让路的后台生成全速跑完，别挡着用户。
+                        if (background) run() else llm.withForegroundPriority(run)
                     }
                 } finally {
                     watchdog.cancel()
@@ -1232,7 +1339,10 @@ class LlmService(private val app: App) {
                 val loadedAssistant = assistant?.takeIf { it.loaded }
                 if (loadedAssistant != null) {
                     assistantLock.withLock {
-                        withTimeout(30_000) { loadedAssistant.generate(Prompts.CORRECT, user, 200, 0.1f) }
+                        // 校对是纯后台任务：给字幕让路；若因此超时，本句校对直接跳过。
+                        withTimeout(30_000) {
+                            loadedAssistant.generate(Prompts.CORRECT, user, 200, 0.1f, background = true)
+                        }
                     }
                 } else {
                     val llm = localTranslator() ?: return null

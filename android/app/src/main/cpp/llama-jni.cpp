@@ -8,10 +8,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "chat.h"
@@ -30,6 +32,9 @@ struct LlamaContext {
     bool has_template = false;
     std::mutex mutex;
     std::atomic<bool> cancel{false};
+    // Set per call: true for auto background work (class summaries, auto Q&A, corrections)
+    // that must never compete with live translation for the CPU.
+    std::atomic<bool> background{false};
     int32_t n_ctx = 2048;
     int32_t n_batch = 512;
     llama_batch prompt_batch{};
@@ -37,6 +42,46 @@ struct LlamaContext {
     bool batches_ready = false;
     std::vector<llama_token> cached_tokens;
 };
+
+// ---------------------------------------------------------------------------------------------
+// Foreground-priority gate.
+//
+// A tablet has 4-6 fast cores. When the assistant model (up to 4B) generates a summary or an
+// auto-answer at the same time as the translator, both run at well under half speed and the
+// subtitle visibly stalls. Background generations therefore pause between decode steps for as
+// long as foreground work is in flight, and resume by themselves afterwards (no work is lost).
+//
+// Foreground = any non-background generation (live/draft translation, user-initiated questions)
+// plus an explicit, self-expiring hold the app sets while a final ASR pass is pending.
+// ---------------------------------------------------------------------------------------------
+static std::atomic<int> g_foreground_generating{0};
+static std::atomic<int64_t> g_foreground_hold_until_ms{0};
+
+static int64_t steady_now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static bool foreground_busy() {
+    return g_foreground_generating.load(std::memory_order_relaxed) > 0 ||
+           steady_now_ms() < g_foreground_hold_until_ms.load(std::memory_order_relaxed);
+}
+
+struct ForegroundScope {
+    const bool active;
+    explicit ForegroundScope(bool a) : active(a) {
+        if (active) g_foreground_generating.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~ForegroundScope() {
+        if (active) g_foreground_generating.fetch_sub(1, std::memory_order_relaxed);
+    }
+    ForegroundScope(const ForegroundScope &) = delete;
+    ForegroundScope &operator=(const ForegroundScope &) = delete;
+};
+
+// Background prompts are fed in small chunks so the gate can engage within about a second
+// even while a long (multi-thousand token) assistant prompt is being prefilled.
+static const int32_t BACKGROUND_PREFILL_CHUNK = 32;
 
 static bool llama_abort_cb(void *data) {
     auto *h = static_cast<LlamaContext *>(data);
@@ -358,6 +403,20 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
     if (!h) return env->NewStringUTF("");
     std::lock_guard<std::mutex> lock(h->mutex);
     h->cancel.store(false, std::memory_order_relaxed);
+    const bool background = h->background.load(std::memory_order_relaxed);
+    // Counted for the whole call, so background generations stay paused from prefill to last token.
+    ForegroundScope foreground(!background);
+    // Returns false if the generation was cancelled while waiting for foreground work to finish.
+    // `h->background` is re-read on every step: the app clears it when a user-initiated request
+    // starts waiting for this model, so a paused background job finishes at full speed instead of
+    // keeping the user waiting behind it (no priority inversion).
+    auto yield_to_foreground = [&]() -> bool {
+        while (h->background.load(std::memory_order_relaxed) && foreground_busy()) {
+            if (h->cancel.load(std::memory_order_relaxed)) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return !h->cancel.load(std::memory_order_relaxed);
+    };
 
     std::string system = jstring_to_string(env, jsystem);
     std::string user = jstring_to_string(env, juser);
@@ -418,12 +477,12 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         h->cached_tokens.clear();
     }
 
-    const int32_t n_batch = h->n_batch;
+    const int32_t n_batch = background ? std::min(h->n_batch, BACKGROUND_PREFILL_CHUNK) : h->n_batch;
     llama_batch &batch = h->prompt_batch;
     int32_t rc = 0;
     bool cancelled = false;
     for (int32_t off = (int32_t) common_prefix; off < (int32_t) tokens.size(); off += n_batch) {
-        if (h->cancel.load(std::memory_order_relaxed)) {
+        if (!yield_to_foreground() || h->cancel.load(std::memory_order_relaxed)) {
             cancelled = true;
             break;
         }
@@ -529,7 +588,7 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
             }
         }
 
-        if (h->cancel.load(std::memory_order_relaxed)) break;
+        if (!yield_to_foreground()) break;
         single.token[0] = id;
         single.pos[0] = n_past;
         single.n_seq_id[0] = 1;
@@ -566,6 +625,23 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
     llama_sampler_free(smpl);
     if (cbClass) env->DeleteLocalRef(cbClass);
     return to_jstring(env, full);
+}
+
+// Marks generations on this context as background (true) or foreground (false). Set before each
+// generate(); clearing it while a background generate() is running promotes that run.
+extern "C" JNIEXPORT void JNICALL
+Java_com_localinterpreter_tablet_llm_LlamaNative_setBackground(JNIEnv *, jclass, jlong handle,
+                                                               jboolean background) {
+    auto *h = reinterpret_cast<LlamaContext *>(handle);
+    if (h) h->background.store(background == JNI_TRUE, std::memory_order_relaxed);
+}
+
+// Pauses background generations for `holdMs` from now (0 releases the hold immediately).
+// The hold expires by itself, so a missed release can never stall the assistant for good.
+extern "C" JNIEXPORT void JNICALL
+Java_com_localinterpreter_tablet_llm_LlamaNative_nativeHoldForeground(JNIEnv *, jclass, jlong holdMs) {
+    g_foreground_hold_until_ms.store(holdMs > 0 ? steady_now_ms() + (int64_t) holdMs : 0,
+                                     std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL

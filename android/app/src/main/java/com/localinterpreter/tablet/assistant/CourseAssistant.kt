@@ -24,7 +24,7 @@ class CourseAssistant(private val app: App) {
             if (transcript.isNotBlank()) appendLine("\n相关课堂原话：\n$transcript")
         }.clip(4600)
         val prompt = "$body\n\n问题：$question"
-        return app.llm.analyze(Prompts.COURSE_QA_SYSTEM, prompt, 700, 0.3f, onToken) ?: ""
+        return app.llm.analyze(Prompts.COURSE_QA_SYSTEM, prompt, 700, 0.3f, onToken = onToken) ?: ""
     }
 
     suspend fun outline(courseId: Long): String {

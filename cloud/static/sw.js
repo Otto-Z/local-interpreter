@@ -1,4 +1,4 @@
-const CACHE_NAME = 'local-interpreter-pwa-v1';
+const CACHE_NAME = 'local-interpreter-pwa-v2';
 const SHELL = ['/', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
@@ -35,6 +35,18 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Cache-first for static app shell.
-  e.respondWith(caches.match(e.request).then((cached) => cached || fetch(e.request)));
+  // Network-first for the app shell too, so fixes reach installed PWAs immediately;
+  // the cached copy is only the offline fallback. Never cache other origins' responses.
+  if (url.origin !== self.location.origin) return;
+  e.respondWith(
+    fetch(e.request)
+      .then((res) => {
+        if (res.ok && SHELL.includes(url.pathname)) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(e.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(e.request))
+  );
 });

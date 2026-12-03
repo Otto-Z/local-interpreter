@@ -206,6 +206,7 @@
           openAuthModal();
           return;
         }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         state.data = await res.json();
         state.offline = false;
         localStorage.setItem('li_cached_knowledge', JSON.stringify(state.data));
@@ -232,6 +233,11 @@
     function esc(s) {
       return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
+    // 内联事件处理器里的参数：HTML 属性会先把 &#39; 解码回引号再交给 JS 执行，
+    // 所以只做 HTML 转义不够（同步来的 id 可注入脚本）。先 JSON 编码成合法 JS 字符串字面量，再做 HTML 转义。
+    function jsArg(s) {
+      return esc(JSON.stringify(String(s == null ? '' : s)).replace(/</g, '\\u003c'));
+    }
     function fmtTime(ms) {
       if (!ms) return '';
       const d = new Date(ms);
@@ -241,7 +247,7 @@
     function courseChips() {
       const chips = [`<button class="chip ${state.courseId==='all'?'active':''}" onclick="selectCourse('all')">全部课程</button>`];
       for (const c of state.data.courses) {
-        chips.push(`<button class="chip ${state.courseId===c.id?'active':''}" onclick="selectCourse('${esc(c.id)}')">${esc(c.name)}</button>`);
+        chips.push(`<button class="chip ${state.courseId===c.id?'active':''}" onclick="selectCourse(${jsArg(c.id)})">${esc(c.name)}</button>`);
       }
       return `<div class="chips">${chips.join('')}</div>`;
     }
@@ -296,6 +302,10 @@
         if (res.ok) {
           btn.textContent = '✓ 已保存到云端';
           setTimeout(() => { btn.textContent = '保存笔记（将同步回 Mac / 平板）'; }, 1600);
+        } else {
+          btn.textContent = (res.status === 401 || res.status === 403) ? '鉴权失败，请重新输入 Token' : '保存失败，请稍后重试';
+          setTimeout(() => { btn.textContent = '保存笔记（将同步回 Mac / 平板）'; }, 2200);
+          if (res.status === 401 || res.status === 403) openAuthModal();
         }
       } catch (_) {
         btn.textContent = '离线无法上传，请联网重试';
@@ -324,7 +334,7 @@
         return;
       }
       box.innerHTML = state.searchResults.map(h => `
-        <div class="card" ${h.session_id ? `onclick="openSession('${esc(h.session_id)}')" style="cursor:pointer;"` : ''}>
+        <div class="card" ${h.session_id ? `onclick="openSession(${jsArg(h.session_id)})" style="cursor:pointer;"` : ''}>
           <div class="meta"><span class="tag">${esc(h.kind)}</span><span>${fmtTime(h.updated_at)}</span></div>
           <div class="card-title">${esc(h.title)}</div>
           <div class="body">${esc(h.snippet)}</div>
@@ -355,7 +365,7 @@
         <div class="card">
           <div class="card-title">📝 我的复习笔记</div>
           <textarea id="noteArea" placeholder="在手机上补充复习要点，下次 Mac / 平板同步时自动带回…">${esc(s.user_note || '')}</textarea>
-          <button id="saveNoteBtn" class="btn primary" style="margin-top:8px;width:100%;" onclick="saveUserNote('${esc(s.id)}')">保存笔记（将同步回 Mac / 平板）</button>
+          <button id="saveNoteBtn" class="btn primary" style="margin-top:8px;width:100%;" onclick="saveUserNote(${jsArg(s.id)})">保存笔记（将同步回 Mac / 平板）</button>
         </div>
         ${(d.questions || []).length ? `
           <div class="card">
@@ -384,7 +394,7 @@
               <div class="seg-item">
                 <div class="row">
                   <div class="seg-src">${esc(seg.src_text)}</div>
-                  <button class="pill" onclick="toggleSegBookmark('${esc(s.id)}','${esc(seg.id)}')">${bmSet.has(seg.id) ? '★' : '☆'}</button>
+                  <button class="pill" onclick="toggleSegBookmark(${jsArg(s.id)},${jsArg(seg.id)})">${bmSet.has(seg.id) ? '★' : '☆'}</button>
                 </div>
                 <div class="seg-tgt">${esc(seg.tgt_text)}</div>
               </div>
@@ -410,7 +420,7 @@
           }
         }
         root.innerHTML = courseChips() + (cards.length ? cards.map(({session, kp}) => `
-          <div class="card" onclick="openSession('${esc(session.id)}')" style="cursor:pointer;">
+          <div class="card" onclick="openSession(${jsArg(session.id)})" style="cursor:pointer;">
             <div class="row">
               <div class="card-title" style="margin:0;">${esc(kp.title)}</div>
               <span class="stars">${'★'.repeat(Math.max(1, Math.min(3, kp.importance||2)))}</span>
@@ -424,7 +434,7 @@
       } else if (state.tab === 'sessions') {
         const sessions = filteredSessions();
         root.innerHTML = courseChips() + (sessions.length ? sessions.map(s => `
-          <div class="card" onclick="openSession('${esc(s.id)}')" style="cursor:pointer;">
+          <div class="card" onclick="openSession(${jsArg(s.id)})" style="cursor:pointer;">
             <div class="card-title">${esc(s.title || '未命名课次')}</div>
             <div class="meta">
               <span>${fmtTime(s.started_at)}</span>

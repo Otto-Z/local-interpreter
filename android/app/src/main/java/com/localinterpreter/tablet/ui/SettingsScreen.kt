@@ -151,6 +151,7 @@ fun SettingsScreen(
     var selfTestResult by remember { mutableStateOf("") }
     var evalBusy by remember { mutableStateOf(false) }
     var evalResult by remember { mutableStateOf("") }
+    var tuneBusy by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var logText by remember { mutableStateOf("") }
     var pendingLogExport by remember { mutableStateOf<String?>(null) }
@@ -530,7 +531,7 @@ fun SettingsScreen(
                                                     value = llmThreadsDraft,
                                                     range = 1f..8f,
                                                     steps = 6,
-                                                    enabled = !liveBusy,
+                                                    enabled = !liveBusy && !tuneBusy,
                                                     onChange = { v -> llmThreadsDraft = v },
                                                     onFinish = {
                                                         val next = llmThreadsDraft.toInt()
@@ -568,7 +569,34 @@ fun SettingsScreen(
                                                         },
                                                         enabled = !evalBusy && !liveBusy && !selfTestBusy,
                                                     )
-                                                    Text("用固定例句测试当前首字与整句耗时", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    MiniButton(
+                                                        text = if (tuneBusy) "调优中…" else "自动选线程",
+                                                        icon = Icons.Default.Tune,
+                                                        onClick = {
+                                                            if (!evalBusy) {
+                                                                scope.launch {
+                                                                    evalBusy = true
+                                                                    tuneBusy = true
+                                                                    try {
+                                                                        evalResult = app.llm.autoTuneThreads { msg -> evalResult = msg }
+                                                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                                                        throw e
+                                                                    } catch (e: Exception) {
+                                                                        evalResult = "自动调优失败，已恢复原线程数：${e.message?.take(120)}"
+                                                                    } finally {
+                                                                        tuneBusy = false
+                                                                        evalBusy = false
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        enabled = !evalBusy && !liveBusy && !selfTestBusy,
+                                                    )
+                                                    Text(
+                                                        "测速：用固定例句测当前首字与整句耗时。自动选线程：逐档实测后采用最快的一档，约一分钟。",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
                                                 }
                                                 if (evalResult.isNotBlank()) {
                                                     Spacer(Modifier.height(8.dp))

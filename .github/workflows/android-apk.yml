@@ -52,6 +52,48 @@ jobs:
             "ndk;27.2.12479018" \
             "cmake;3.31.5"
 
+      # 实验性 Adreno GPU 翻译：llama.cpp 的 OpenCL 后端编译时需要 Khronos 头文件和一个 libOpenCL.so 来链接。
+      # 这里用 NDK 现场编译官方 ICD Loader，只用于链接、不打进 APK；运行时加载的是平板自带的高通驱动。
+      - name: Prepare OpenCL headers & link library (Adreno GPU backend)
+        env:
+          OPENCL_HEADERS_REF: v2025.07.22
+          OPENCL_HEADERS_SHA: 8a97ebc88daa3495d6f57ec10bb515224400186f
+          OPENCL_ICD_REF: v2025.07.22
+          OPENCL_ICD_SHA: ad770a1b64c6b8d5f2ed4e153f22e4f45939f27f
+        run: |
+          set -euo pipefail
+          OCL="$RUNNER_TEMP/opencl"
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          CMAKE_BIN="$ANDROID_HOME/cmake/3.31.5/bin"
+          mkdir -p "$OCL/src" "$OCL/include" "$OCL/lib"
+          clone_pinned() {
+            git clone --quiet --depth 1 --branch "$2" "https://github.com/KhronosGroup/$1" "$OCL/src/$1"
+            actual=$(git -C "$OCL/src/$1" rev-parse HEAD)
+            if [ "$actual" != "$3" ]; then
+              echo "::error::$1 $2 指向 $actual，与固定的 $3 不一致"
+              exit 1
+            fi
+          }
+          clone_pinned OpenCL-Headers "$OPENCL_HEADERS_REF" "$OPENCL_HEADERS_SHA"
+          clone_pinned OpenCL-ICD-Loader "$OPENCL_ICD_REF" "$OPENCL_ICD_SHA"
+          cp -r "$OCL/src/OpenCL-Headers/CL" "$OCL/include/"
+          "$CMAKE_BIN/cmake" -S "$OCL/src/OpenCL-ICD-Loader" -B "$OCL/build" -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$CMAKE_BIN/ninja" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=29 \
+            -DANDROID_STL=c++_shared \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR="$OCL/include" \
+            -DBUILD_TESTING=OFF
+          "$CMAKE_BIN/cmake" --build "$OCL/build" --target OpenCL
+          cp "$OCL/build/libOpenCL.so" "$OCL/lib/libOpenCL.so"
+          # 安卓上的驱动文件名就是 libOpenCL.so：SONAME 带版本号的话 GPU 模块在设备上会找不到它。
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READELF" -d "$OCL/lib/libOpenCL.so" | grep SONAME
+          "$READELF" -d "$OCL/lib/libOpenCL.so" | grep -q 'SONAME.*\[libOpenCL\.so\]'
+          echo "OPENCL_SDK_DIR=$OCL" >> "$GITHUB_ENV"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -67,7 +109,8 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon --console=plain
+          ./gradlew :app:assembleRelease --no-daemon --console=plain \
+            -PenableOpenCL=true -PopenclSdkDir="$OPENCL_SDK_DIR"
 
       - name: Prepare & verify APK artifact
         run: |
@@ -76,6 +119,17 @@ jobs:
           cp "$APK_SRC" "$APK_OUT"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK_OUT"
           ls -lh "$APK_OUT"
+          # GPU 模块必须在包里，且只依赖设备自带的 libOpenCL.so；链接用的 ICD Loader 绝不能被打进 APK。
+          unzip -l "$APK_OUT" | grep "lib/arm64-v8a/"
+          unzip -l "$APK_OUT" | grep -q "lib/arm64-v8a/libli-gpu-opencl.so"
+          if unzip -l "$APK_OUT" | grep -q "lib/arm64-v8a/libOpenCL.so"; then
+            echo "::error::APK 里不应包含 libOpenCL.so"
+            exit 1
+          fi
+          READELF="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          unzip -p "$APK_OUT" lib/arm64-v8a/libli-gpu-opencl.so > "$RUNNER_TEMP/libli-gpu-opencl.so"
+          "$READELF" -d "$RUNNER_TEMP/libli-gpu-opencl.so" | grep NEEDED
+          "$READELF" -d "$RUNNER_TEMP/libli-gpu-opencl.so" | grep -q 'NEEDED.*\[libOpenCL\.so\]'
           echo "APK_FILE=$APK_OUT" >> "$GITHUB_ENV"
 
       - name: Upload APK as Workflow Artifact

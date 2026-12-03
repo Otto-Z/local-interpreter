@@ -64,6 +64,21 @@ cd android
 
 （`app/localinterpreter.jks` 是仓库自带的本机测试签名，正式分发请换成自己的 keystore。）
 
+### 实验性 GPU 加速翻译（Adreno / OpenCL）
+
+CI 发布的 APK 带有 llama.cpp 的 OpenCL 后端，设置「翻译与助教」里会出现「GPU 加速翻译（实验性）」开关和「对比 CPU/GPU」按钮。
+
+- 只有翻译模型（Q4_K_M）放到 GPU，语音识别和助教始终用 CPU；1.25bit 三元模型的 STQ1_0 格式 OpenCL 没有对应实现，开关对它不生效。
+- 只在打开开关后才加载 GPU 模块（`libli-gpu-opencl.so`）并探测驱动。驱动不可用时自动回退 CPU；如果驱动在初始化或首次推理时让应用崩溃，下次启动会自动关掉开关。
+- 第一次加载要编译 OpenCL 程序（可能一两分钟），结果缓存在应用私有目录，之后加载很快。
+- llama.cpp 官方验证过 Adreno 750/830 等骁龙平台；Adreno 740（骁龙 8 Gen 2）在代码里按同一代处理，但还没有官方测试记录。
+
+本地编译带 GPU 的版本需要先准备 Khronos OpenCL 头文件和一个用 NDK 编译的 `libOpenCL.so`（只用于链接，不会打进 APK），做法见 `.github/workflows/android-apk.yml` 的 “Prepare OpenCL” 步骤：
+
+```bash
+./gradlew :app:assembleRelease -PenableOpenCL=true -PopenclSdkDir=/path/to/opencl   # 目录里要有 include/CL/*.h 和 lib/libOpenCL.so
+```
+
 ## 架构
 
 ```

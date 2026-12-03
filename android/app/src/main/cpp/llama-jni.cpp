@@ -4,6 +4,7 @@
 
 #include <android/log.h>
 #include <jni.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -41,7 +42,14 @@ struct LlamaContext {
     llama_batch single_batch{};
     bool batches_ready = false;
     std::vector<llama_token> cached_tokens;
+    // Layers actually placed on a GPU (0 = CPU only, also after a silent GPU -> CPU fallback).
+    int32_t gpu_layers = 0;
 };
+
+// The backend registry is a plain vector inside ggml: loading the OpenCL module while another
+// thread enumerates devices (a concurrent model load) would be a data race. Everything that reads
+// or changes the registry, including model/context creation, holds this lock.
+static std::mutex g_registry_mutex;
 
 // ---------------------------------------------------------------------------------------------
 // Foreground-priority gate.
@@ -240,25 +248,68 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_init(JNIEnv *env, jclass, jstri
     }
 }
 
-static bool has_gpu_backend_internal() {
+// Caller must hold g_registry_mutex.
+static std::vector<ggml_backend_dev_t> gpu_devices_locked() {
+    std::vector<ggml_backend_dev_t> out;
     const size_t dev_count = ggml_backend_dev_count();
     for (size_t i = 0; i < dev_count; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         enum ggml_backend_dev_type t = ggml_backend_dev_type(dev);
         if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            return true;
+            out.push_back(dev);
         }
     }
-    return false;
+    return out;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_nativeHasGpuBackend(JNIEnv *, jclass) {
-    return has_gpu_backend_internal() ? JNI_TRUE : JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_registry_mutex);
+    return gpu_devices_locked().empty() ? JNI_FALSE : JNI_TRUE;
+}
+
+// Loads the opt-in OpenCL (Adreno) backend module once per process and returns the description of
+// the first usable GPU, or "" when the module is missing, the vendor driver cannot be loaded, or the
+// GPU is not supported (ggml drops non-Adreno / pre-OpenCL-2.0 devices during the probe).
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_localinterpreter_tablet_llm_LlamaNative_nativeLoadOpenCl(JNIEnv *env, jclass, jstring libDir,
+                                                                  jstring cacheDir) {
+    std::lock_guard<std::mutex> lock(g_registry_mutex);
+#ifdef LOCAL_OPENCL_MODULE
+    static bool attempted = false;
+    if (!attempted) {
+        attempted = true;
+        // Compiling the ~250 OpenCL kernels takes a while on first use; without a writable cache
+        // directory (Android has no TMPDIR) ggml would recompile them on every model load.
+        const std::string cache = jstring_to_string(env, cacheDir);
+        if (!cache.empty()) setenv("GGML_OPENCL_KERNEL_CACHE_DIR", cache.c_str(), 1);
+        const std::string path = jstring_to_string(env, libDir) + "/" + LOCAL_OPENCL_MODULE;
+        LOGI("loading OpenCL backend %s", path.c_str());
+        ggml_backend_reg_t reg = ggml_backend_load(path.c_str());
+        if (reg) {
+            LOGI("OpenCL backend loaded: %zu usable device(s)", ggml_backend_reg_dev_count(reg));
+        } else {
+            LOGW("OpenCL backend unavailable (vendor libOpenCL.so missing or not accessible)");
+        }
+    }
+    for (ggml_backend_dev_t dev : gpu_devices_locked()) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char *reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (reg_name && std::strcmp(reg_name, "OpenCL") == 0) {
+            const char *desc = ggml_backend_dev_description(dev);
+            return to_jstring(env, desc && desc[0] ? desc : ggml_backend_dev_name(dev));
+        }
+    }
+#else
+    (void) libDir;
+    (void) cacheDir;
+#endif
+    return to_jstring(env, "");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_nativeBackendSummary(JNIEnv *env, jclass) {
+    std::lock_guard<std::mutex> lock(g_registry_mutex);
     const size_t dev_count = ggml_backend_dev_count();
     std::string out;
     for (size_t i = 0; i < dev_count; ++i) {
@@ -284,8 +335,13 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
     const std::string path_str(path ? path : "");
     env->ReleaseStringUTFChars(modelPath, path);
 
-    const bool want_gpu = nGpuLayers > 0 && has_gpu_backend_internal();
-    const int32_t requested_gpu_layers = want_gpu ? nGpuLayers : 0;
+    std::lock_guard<std::mutex> registry_lock(g_registry_mutex);
+    // Only models that asked for the GPU may touch it. An explicit (possibly empty) device list also
+    // keeps CPU-only models from initialising a registered GPU backend at all, which for OpenCL
+    // would compile every kernel and reserve its scratch buffers for nothing.
+    const std::vector<ggml_backend_dev_t> gpu_devs =
+        nGpuLayers > 0 ? gpu_devices_locked() : std::vector<ggml_backend_dev_t>{};
+    const int32_t requested_gpu_layers = gpu_devs.empty() ? 0 : nGpuLayers;
 
     auto *h = new LlamaContext();
     h->n_ctx = nCtx < 512 ? 512 : nCtx;
@@ -300,7 +356,12 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
         : threads;
 
     auto try_init = [&](int32_t gpu_layers) -> bool {
+        std::vector<ggml_backend_dev_t> devices;
+        if (gpu_layers > 0) devices = gpu_devs;
+        devices.push_back(nullptr);
+
         llama_model_params mparams = llama_model_default_params();
+        mparams.devices = devices.data();
         mparams.n_gpu_layers = gpu_layers;
         mparams.use_extra_bufts = true;
 
@@ -319,6 +380,7 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
         cparams.n_threads_batch = batch_threads;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         cparams.offload_kqv = gpu_layers > 0;
+        cparams.op_offload = gpu_layers > 0;
         cparams.no_perf = true;
         cparams.abort_callback = llama_abort_cb;
         cparams.abort_callback_data = h;
@@ -348,6 +410,7 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
         }
     }
 
+    h->gpu_layers = active_gpu_layers;
     h->prompt_batch = llama_batch_init(h->n_batch, 0, 1);
     h->single_batch = llama_batch_init(1, 0, 1);
     h->batches_ready = true;
@@ -642,6 +705,12 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_nativeHoldForeground(JNIEnv *, jclass, jlong holdMs) {
     g_foreground_hold_until_ms.store(holdMs > 0 ? steady_now_ms() + (int64_t) holdMs : 0,
                                      std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_localinterpreter_tablet_llm_LlamaNative_nativeGpuLayers(JNIEnv *, jclass, jlong handle) {
+    auto *h = reinterpret_cast<LlamaContext *>(handle);
+    return h ? h->gpu_layers : 0;
 }
 
 extern "C" JNIEXPORT void JNICALL

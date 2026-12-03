@@ -41,7 +41,7 @@ data class SettingsData(
     val noiseSuppression: String = "standard",
     /** 2 秒环境测噪校准得到的初始底噪基线（RMS）；0 表示未校准使用默认自适应初始值。 */
     val calibratedNoiseFloor: Float = 0f,
-    /** 实验性 Vulkan GPU 加速开关（仅当构建包含 Vulkan 后端且设备支持时生效，失败自动回退 CPU）。 */
+    /** 实验性 GPU 加速翻译：只把翻译模型（Q4_K_M）放到 GPU（发布版用 OpenCL/Adreno），识别和助教仍用 CPU；失败自动回退 CPU。 */
     val useGpu: Boolean = false,
     /** 主同传页译文字号（sp），支持界面一键缩放。 */
     val liveFontSize: Int = 21,

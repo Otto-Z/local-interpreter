@@ -1,5 +1,6 @@
 package com.localinterpreter.tablet.llm
 
+import java.io.File
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -13,6 +14,9 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
 
     @Volatile private var closed = false
     private val rwLock = ReentrantReadWriteLock()
+
+    /** 实际放到 GPU 上的层数；0 = 纯 CPU（包括 GPU 初始化失败后自动回退的情况）。 */
+    val gpuLayers: Int = nativeGpuLayers(handle)
 
     fun interface TokenCallback {
         fun onToken(token: String)
@@ -80,6 +84,36 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             backendReady = true
         }
 
+        /** 安装包里带的实验性 OpenCL（Adreno）GPU 模块；要和 CMakeLists.txt 里的 LOCAL_OPENCL_MODULE_NAME 一致。 */
+        private const val OPENCL_MODULE = "libli-gpu-opencl.so"
+
+        /** null = 本进程还没尝试加载 OpenCL；"" = 试过但没有可用 GPU。 */
+        @Volatile
+        private var openClGpu: String? = null
+
+        /** 这个安装包是否编进了 OpenCL GPU 模块（只看文件，不碰 GPU 驱动）。 */
+        fun hasOpenClModule(nativeLibDir: String): Boolean = File(nativeLibDir, OPENCL_MODULE).isFile
+
+        /**
+         * 按需加载 OpenCL GPU 后端（每个进程只试一次），返回 GPU 名称；没有可用 GPU 时返回空串。
+         * 会探测厂商 GPU 驱动，调用前应先用 [GpuGuard] 打上崩溃保护标记。
+         */
+        @Synchronized
+        fun enableOpenCl(nativeLibDir: String, kernelCacheDir: String): String {
+            openClGpu?.let { return it }
+            ensureBackend(nativeLibDir)
+            val name = if (hasOpenClModule(nativeLibDir)) {
+                runCatching { nativeLoadOpenCl(nativeLibDir, kernelCacheDir) }.getOrDefault("")
+            } else {
+                ""
+            }
+            openClGpu = name
+            return name
+        }
+
+        /** 本进程已加载的 OpenCL GPU 名称；还没加载过时返回 null。 */
+        fun openClGpuName(): String? = openClGpu
+
         fun hasGpuBackend(nativeLibDir: String): Boolean {
             return runCatching {
                 ensureBackend(nativeLibDir)
@@ -115,6 +149,12 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
 
         @JvmStatic
         private external fun nativeBackendSummary(): String
+
+        @JvmStatic
+        private external fun nativeLoadOpenCl(nativeLibDir: String, kernelCacheDir: String): String
+
+        @JvmStatic
+        private external fun nativeGpuLayers(handle: Long): Int
 
         @JvmStatic
         private external fun create(modelPath: String, nCtx: Int, nThreads: Int, nGpuLayers: Int): Long

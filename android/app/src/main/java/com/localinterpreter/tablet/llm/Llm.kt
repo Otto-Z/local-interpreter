@@ -261,6 +261,14 @@ private suspend fun <T> runCancellableBlocking(onCancel: () -> Unit, block: () -
 
 private data class ThreadBench(val threads: Int, val firstMs: Long, val totalMs: Long)
 
+private data class SpeedSample(val firstMs: Long, val totalMs: Long)
+
+/** 测速固定用这两句，CPU/GPU、不同线程数之间的结果才可比。 */
+private val BENCH_SAMPLES = listOf(
+    "今天下午三点我们在大会议室开项目评审会，请把上周的原型带过来。",
+    "这门课的期末成绩由平时作业、课堂展示和闭卷考试三部分组成，分别占百分之三十、二十和五十。",
+)
+
 class LocalLlm(
     private val path: File,
     private val contextSize: Int,
@@ -278,6 +286,11 @@ class LocalLlm(
     @Volatile private var closed = false
     @Volatile var loaded = false
         private set
+    /** 加载后是否真的跑在 GPU 上（请求了 GPU 但驱动不可用时会自动回退 CPU，这里就是 false）。 */
+    @Volatile var onGpu = false
+        private set
+    // 第一次 GPU 生成顺利结束前一直挂着崩溃保护标记（见 GpuGuard）。
+    @Volatile private var gpuVerified = false
 
     suspend fun ensureLoaded(): Boolean = mutex.withLock {
         if (closed) return false
@@ -291,7 +304,7 @@ class LocalLlm(
             val needBytes = (path.length() * 0.6).toLong().coerceIn(400L * 1024 * 1024, 1_800_000_000L)
             val availBytes = AppLog.availableBytes()
             val libDir = App.instance.applicationInfo.nativeLibraryDir
-            val gpuLayers = if (useGpu && LlamaNative.hasGpuBackend(libDir)) 99 else 0
+            val gpuLayers = if (useGpu) gpuLayersFor(libDir) else 0
             AppLog.d(
                 "LLM",
                 "$label 开始加载 ${path.name} size=${path.length() / 1_048_576}MB ctx=$contextSize threads=$threads " +
@@ -302,11 +315,21 @@ class LocalLlm(
                     "LLM",
                     "$label 内存不足：可用 ${availBytes / 1_048_576}MB，建议 ${needBytes / 1_048_576}MB；跳过加载"
                 )
+                if (gpuLayers > 0) GpuGuard.disarm(App.instance)
                 return@withContext false
             }
             try {
                 LlamaNative.ensureBackend(libDir)
+                if (gpuLayers > 0) GpuGuard.arm(App.instance, "把翻译模型放进 GPU")
                 val n = LlamaNative.load(path.absolutePath, contextSize, threads, gpuLayers)
+                onGpu = (n?.gpuLayers ?: 0) > 0
+                if (onGpu) {
+                    // 编译和显存都过了，最后一道坎是第一次在 GPU 上真正跑 kernel。
+                    GpuGuard.arm(App.instance, "第一次在 GPU 上翻译")
+                } else if (gpuLayers > 0) {
+                    GpuGuard.disarm(App.instance)
+                    AppLog.e("LLM", "$label GPU 初始化失败，已自动回退 CPU")
+                }
                 val accepted = synchronized(lifecycleLock) {
                     if (closed) {
                         false
@@ -319,19 +342,41 @@ class LocalLlm(
                 if (!accepted) {
                     n?.close()
                     loaded = false
+                    releaseGpuGuard()
                     return@withContext false
                 }
                 AppLog.d(
                     "LLM",
-                    "$label 加载${if (loaded) "成功" else "失败"} ${System.currentTimeMillis() - started}ms ${AppLog.memory()}"
+                    "$label 加载${if (loaded) "成功" else "失败"} ${System.currentTimeMillis() - started}ms " +
+                        "device=${if (onGpu) "GPU(${n?.gpuLayers}层)" else "CPU"} ${AppLog.memory()}"
                 )
                 loaded
             } catch (t: Throwable) {
                 loaded = false
+                onGpu = false
+                if (gpuLayers > 0) GpuGuard.disarm(App.instance)
                 AppLog.e("LLM", "$label 加载异常 ${System.currentTimeMillis() - started}ms", t)
                 false
             }
         }
+    }
+
+    /**
+     * 只有用户打开了 GPU 翻译才会走到这里：按需加载 OpenCL 模块并探测驱动（带崩溃保护），
+     * 有可用 GPU 时返回要放上去的层数，否则 0（继续用 CPU）。
+     */
+    private fun gpuLayersFor(libDir: String): Int {
+        val ctx = App.instance
+        if (LlamaNative.hasOpenClModule(libDir)) {
+            if (LlamaNative.openClGpuName() == null) GpuGuard.arm(ctx, "加载 GPU 驱动")
+            val cacheDir = File(ctx.noBackupFilesDir, "opencl-kernels").apply { mkdirs() }.absolutePath
+            val gpu = LlamaNative.enableOpenCl(libDir, cacheDir)
+            GpuGuard.disarm(ctx)
+            AppLog.d("LLM", "$label OpenCL GPU：${gpu.ifBlank { "不可用（驱动缺失或 GPU 不受支持）" }}")
+            if (gpu.isNotBlank()) return 99
+        }
+        // 自行用 -PenableVulkan=true 编译的版本走 Vulkan。
+        return if (LlamaNative.hasGpuBackend(libDir)) 99 else 0
     }
 
     suspend fun generate(
@@ -354,9 +399,14 @@ class LocalLlm(
                     if (closed) throw IllegalStateException("$label 已卸载")
                     // 与 withForegroundPriority 互斥：已有用户请求在等这个模型时，本次不再让路。
                     synchronized(priorityLock) { n.setBackground(background && foregroundWaiters == 0) }
-                    n.generate(system, user, maxTokens, temperature) { piece ->
-                        if (job?.isCancelled == true) n.cancel()
-                        onToken?.invoke(piece)
+                    try {
+                        n.generate(system, user, maxTokens, temperature) { piece ->
+                            if (job?.isCancelled == true) n.cancel()
+                            onToken?.invoke(piece)
+                        }
+                    } finally {
+                        // 能走到这里说明进程没被 GPU 驱动带崩：撤掉崩溃保护标记。
+                        releaseGpuGuard()
                     }
                 }
             }
@@ -395,6 +445,15 @@ class LocalLlm(
             // 先让正在生成的调用尽快返回，再等它退出 native 临界区后释放句柄。
             runCatching { n.cancel() }
             synchronized(nativeLock) { runCatching { n.close() } }
+        }
+        releaseGpuGuard()
+    }
+
+    /** 还没在 GPU 上生成过就被卸载（例如刚打开开关又关掉）：进程活着，撤掉标记，免得下次启动误判为崩溃。 */
+    private fun releaseGpuGuard() {
+        if (onGpu && !gpuVerified) {
+            gpuVerified = true
+            runCatching { GpuGuard.disarm(App.instance) }
         }
     }
 }
@@ -785,7 +844,6 @@ class LlmService(private val app: App) {
     @Volatile private var assistant: LocalLlm? = null
     @Volatile private var assistantPath: String = ""
     @Volatile private var assistantThreads: Int = 0
-    @Volatile private var assistantUseGpu: Boolean = false
 
     private val apiTranslatorCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<ApiLlm>()
     private val apiAssistantCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<ApiLlm>()
@@ -799,6 +857,34 @@ class LlmService(private val app: App) {
 
     fun backendSummary(): String = LlamaNative.backendSummary(app.applicationInfo.nativeLibraryDir)
 
+    /**
+     * 能否提供「GPU 加速翻译」开关：安装包编进了 OpenCL（Adreno）模块，或是自编译的 Vulkan 版本。
+     * 只检查文件，不会去碰 GPU 驱动；真正能不能用要等打开开关加载时才知道。
+     */
+    fun gpuSupported(): Boolean =
+        LlamaNative.hasOpenClModule(app.applicationInfo.nativeLibraryDir) || hasGpuBackend()
+
+    /**
+     * 翻译模型是否适合放到 GPU。1.25bit 三元模型（STQ1_0）是腾讯的专用格式，OpenCL 后端没有对应 kernel，
+     * 放上去只会让权重在 CPU 和 GPU 之间来回搬，反而更慢，所以只对 Q4_K_M 生效。
+     */
+    fun gpuEligible(s: SettingsData = app.settings.value): Boolean = s.modelVariant == "q4"
+
+    /** 当前翻译模型实际跑在哪里，例如「GPU（QUALCOMM Adreno(TM) 740）」；模型还没加载时返回空串。 */
+    fun translatorDeviceLabel(): String {
+        val t = translator ?: return ""
+        if (!t.loaded) return ""
+        if (!t.onGpu) return "CPU"
+        val name = LlamaNative.openClGpuName().orEmpty()
+        return if (name.isBlank()) "GPU" else "GPU（$name）"
+    }
+
+    /** 只换翻译模型（例如切换 GPU 开关），助教模型保持不动。 */
+    fun reloadTranslator(warmUp: Boolean) {
+        unloadTranslator()
+        if (warmUp) warmUpTranslator()
+    }
+
     private fun localTranslator(s: SettingsData = app.settings.value): LocalLlm? {
         val file = app.models.translatorModel(s.modelVariant)
         val kind = app.models.kindFor(s.modelVariant)
@@ -809,19 +895,21 @@ class LlmService(private val app: App) {
             return null
         }
         val path = file.absolutePath
+        // 只有翻译模型上 GPU：识别（sherpa-onnx）和助教都留在 CPU，三者互不抢同一块硬件。
+        val gpu = s.useGpu && gpuEligible(s)
         if (translator?.loaded == true && translatorPath == path &&
-            translatorThreads == s.llmThreads && translatorUseGpu == s.useGpu
+            translatorThreads == s.llmThreads && translatorUseGpu == gpu
         ) return translator
         return synchronized(this) {
             if (translatorPath != path || translator == null ||
-                translatorThreads != s.llmThreads || translatorUseGpu != s.useGpu
+                translatorThreads != s.llmThreads || translatorUseGpu != gpu
             ) {
                 val old = translator
                 // 翻译只处理「一句原文 + 可选术语表」，1536 已经宽裕；再大只会让 KV 分配/拷贝变慢。
-                translator = LocalLlm(file, 1536, s.llmThreads, "Hy-MT2", s.useGpu)
+                translator = LocalLlm(file, 1536, s.llmThreads, "Hy-MT2", gpu)
                 translatorPath = path
                 translatorThreads = s.llmThreads
-                translatorUseGpu = s.useGpu
+                translatorUseGpu = gpu
                 old?.let { closeInBackground(it) }
             }
             translator
@@ -955,17 +1043,17 @@ class LlmService(private val app: App) {
         val label = if (s.assistantVariant == "1.5b") "Qwen2.5-1.5B" else "Qwen3-4B"
         val path = file.absolutePath
         if (assistant?.loaded == true && assistantPath == path &&
-            assistantThreads == s.llmThreads && assistantUseGpu == s.useGpu
+            assistantThreads == s.llmThreads
         ) return assistant
         return synchronized(this) {
             if (assistantPath != path || assistant == null ||
-                assistantThreads != s.llmThreads || assistantUseGpu != s.useGpu
+                assistantThreads != s.llmThreads
             ) {
                 val old = assistant
-                assistant = LocalLlm(file, 6144, s.llmThreads, label, s.useGpu)
+                // 助教固定用 CPU：GPU 只留给实时翻译，避免两个模型抢显存和 GPU 时间片拖慢字幕。
+                assistant = LocalLlm(file, 6144, s.llmThreads, label, useGpu = false)
                 assistantPath = path
                 assistantThreads = s.llmThreads
-                assistantUseGpu = s.useGpu
                 old?.let { closeInBackground(it) }
             }
             assistant
@@ -999,10 +1087,6 @@ class LlmService(private val app: App) {
         val topo = CpuTopology.info
         val candidates = CpuTopology.threadCandidates(original)
         if (candidates.size < 2) return "这台设备的 CPU 核心数太少，没有可比较的线程档位。"
-        val samples = listOf(
-            "今天下午三点我们在大会议室开项目评审会，请把上周的原型带过来。",
-            "这门课的期末成绩由平时作业、课堂展示和闭卷考试三部分组成，分别占百分之三十、二十和五十。",
-        )
         val rows = mutableListOf<ThreadBench>()
         var chosen = original
         try {
@@ -1010,21 +1094,8 @@ class LlmService(private val app: App) {
                 onProgress("正在测试 $n 线程（${index + 1}/${candidates.size}），请稍候…")
                 app.settings.update { it.copy(llmThreads = n) }
                 reloadLocalModelsForThreadChange(warmUp = false)
-                // 先跑一句极短的：完成模型加载并让 System Prompt 进入前缀缓存，贴近上课时的真实状态。
-                translate("你好", "zh", "en", maxTokens = 8, temperature = 0.0f, allowEmpty = true)
-                var firstSum = 0L
-                var totalSum = 0L
-                for (text in samples) {
-                    val start = android.os.SystemClock.elapsedRealtime()
-                    val firstAt = java.util.concurrent.atomic.AtomicLong(0L)
-                    translate(text, "zh", "en", maxTokens = 96, temperature = 0.0f) {
-                        firstAt.compareAndSet(0L, android.os.SystemClock.elapsedRealtime())
-                    }
-                    val end = android.os.SystemClock.elapsedRealtime()
-                    firstSum += (firstAt.get().takeIf { it > 0L } ?: end) - start
-                    totalSum += end - start
-                }
-                val row = ThreadBench(n, firstSum / samples.size, totalSum / samples.size)
+                val speed = measureTranslation()
+                val row = ThreadBench(n, speed.firstMs, speed.totalMs)
                 rows += row
                 AppLog.d("LLM", "线程测速 threads=$n 首字=${row.firstMs}ms 整句=${row.totalMs}ms")
             }
@@ -1051,6 +1122,87 @@ class LlmService(private val app: App) {
         }
         AppLog.d("LLM", "线程自动调优完成 cpu=${topo.detail} ${summary.replace('\n', ' ')}")
         return summary
+    }
+
+    /**
+     * 用两句固定例句测当前翻译模型的平均「首字 / 整句」耗时。
+     * 先完整加载模型（GPU 首次要编译程序，可能超过翻译看门狗的 60 秒），再跑一句极短的让
+     * System Prompt 进入前缀缓存，贴近上课时的真实状态。
+     */
+    private suspend fun measureTranslation(): SpeedSample {
+        localTranslator()?.ensureLoaded()
+        translate("你好", "zh", "en", maxTokens = 8, temperature = 0.0f, allowEmpty = true)
+        var firstSum = 0L
+        var totalSum = 0L
+        for (text in BENCH_SAMPLES) {
+            val start = android.os.SystemClock.elapsedRealtime()
+            val firstAt = java.util.concurrent.atomic.AtomicLong(0L)
+            translate(text, "zh", "en", maxTokens = 96, temperature = 0.0f) {
+                firstAt.compareAndSet(0L, android.os.SystemClock.elapsedRealtime())
+            }
+            val end = android.os.SystemClock.elapsedRealtime()
+            firstSum += (firstAt.get().takeIf { it > 0L } ?: end) - start
+            totalSum += end - start
+        }
+        return SpeedSample(firstSum / BENCH_SAMPLES.size, totalSum / BENCH_SAMPLES.size)
+    }
+
+    /**
+     * 同一台设备上分别用 CPU 和 GPU 跑同样的例句，并采用更快的一档。
+     *
+     * GPU 只有在整句不比 CPU 慢 5% 以上时才采用：速度相当时放到 GPU 更划算，因为大核可以全部留给语音识别。
+     * 中途失败或被取消时恢复原来的设置。GPU 首次加载要编译 OpenCL 程序，可能需要一两分钟，之后有缓存。
+     */
+    suspend fun compareCpuGpu(onProgress: (String) -> Unit): String {
+        val s0 = app.settings.value
+        if (s0.llmMode != SettingsData.MODE_BUILTIN) return "当前使用 API 翻译，GPU 开关不影响翻译速度。"
+        if (!gpuEligible(s0)) return "1.25bit 三元模型的格式 GPU 还不支持，请先在上面切换到 Q4_K_M 模型再对比。"
+        if (!gpuSupported()) return "这个安装包没有 GPU 模块，无法对比。"
+        val original = s0.useGpu
+        var chosen = original
+        var cpu: SpeedSample? = null
+        var gpu: SpeedSample? = null
+        var gpuDevice = ""
+        try {
+            onProgress("正在测 CPU（1/2），请稍候…")
+            app.settings.update { it.copy(useGpu = false) }
+            reloadTranslator(warmUp = false)
+            cpu = measureTranslation()
+            AppLog.d("LLM", "CPU/GPU 对比 CPU 首字=${cpu.firstMs}ms 整句=${cpu.totalMs}ms")
+
+            onProgress("正在测 GPU（2/2）。第一次要编译 GPU 程序，可能需要一两分钟，请不要离开本页…")
+            app.settings.update { it.copy(useGpu = true) }
+            reloadTranslator(warmUp = false)
+            val llm = localTranslator() ?: throw IllegalStateException(_translatorStatus.value)
+            if (!llm.ensureLoaded()) throw IllegalStateException("翻译模型加载失败")
+            if (llm.onGpu) {
+                gpuDevice = translatorDeviceLabel()
+                gpu = measureTranslation()
+                AppLog.d("LLM", "CPU/GPU 对比 $gpuDevice 首字=${gpu.firstMs}ms 整句=${gpu.totalMs}ms")
+            }
+            chosen = gpu != null && gpu.totalMs <= cpu.totalMs * 1.05
+        } finally {
+            app.settings.update { it.copy(useGpu = chosen) }
+            reloadTranslator(warmUp = true)
+        }
+        val c = cpu ?: return "对比未完成。"
+        val g = gpu
+        return buildString {
+            append("CPU：首字 ${c.firstMs}ms · 整句 ${c.totalMs}ms")
+            if (!chosen) append("  ← 已采用")
+            appendLine()
+            if (g != null) {
+                append("$gpuDevice：首字 ${g.firstMs}ms · 整句 ${g.totalMs}ms")
+                if (chosen) append("  ← 已采用")
+                appendLine()
+                append(
+                    if (chosen) "已打开 GPU 加速翻译，语音识别和助教继续用 CPU。"
+                    else "这台设备上 GPU 没有更快，已保持 CPU 翻译。"
+                )
+            } else {
+                append("GPU：没有检测到可用的 GPU，或 GPU 初始化失败，已保持 CPU 翻译。可以在「存储与诊断」导出日志发给开发者。")
+            }
+        }.also { AppLog.d("LLM", "CPU/GPU 对比完成 ${it.replace('\n', ' ')}") }
     }
 
     fun warmUpTranslator(glossary: String = "") {
@@ -1390,7 +1542,6 @@ class LlmService(private val app: App) {
         assistant = null
         assistantPath = ""
         assistantThreads = 0
-        assistantUseGpu = false
         _assistantStatus.value = "未加载"
         old?.let { closeInBackground(it) }
     }
@@ -1418,7 +1569,6 @@ class LlmService(private val app: App) {
         translatorThreads = 0
         assistantThreads = 0
         translatorUseGpu = false
-        assistantUseGpu = false
         _translatorStatus.value = "未加载"
         _assistantStatus.value = "未加载"
         t?.let { closeInBackground(it) }

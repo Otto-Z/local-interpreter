@@ -47,7 +47,7 @@ touch "$OUT_DIR/$MARKER"
 rustup target add aarch64-linux-android >/dev/null 2>&1 || true
 
 # Plain cargo with the NDK's clang (cargo-ndk would swallow the JSON messages read below).
-HOST_TAG=$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" | head -n1)
+HOST_TAG=$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" | head -n1 || true)
 NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 NDK_CLANG="$NDK_BIN/aarch64-linux-android${API_LEVEL}-clang"
 [[ -x "$NDK_CLANG" ]] || { echo "NDK clang not found: $NDK_CLANG" >&2; exit 1; }
@@ -90,7 +90,7 @@ for sub in lib lib64 bin; do
   fi
 done
 
-LIBCXX=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so' | head -n1)
+LIBCXX=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so' 2>/dev/null | head -n1 || true)
 if [[ -z "$LIBCXX" ]]; then
   echo "libc++_shared.so not found in $ANDROID_NDK_HOME" >&2
   exit 1
@@ -102,10 +102,17 @@ SHERPA_DIR="$ROOT_DIR/android/vendor/sherpa/jniLibs/arm64-v8a"
 cp "$SHERPA_DIR/libsherpa-onnx-c-api.so" "$SHERPA_DIR/libonnxruntime.so" "$OUT_DIR/"
 cp "$ROOT_DIR/android/app/src/main/assets/silero_vad.onnx" "$ROOT_DIR/android/app/src/main/assets/test_zh.wav" "$OUT_DIR/"
 
-# If the NDK linked OpenMP dynamically, ship its runtime too.
-READELF=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf -type f -o -name llvm-readelf -type l | head -n1)
-if [[ -n "$READELF" ]] && "$READELF" -d "$OUT_DIR"/*.so 2>/dev/null | grep -q 'NEEDED.*libomp\.so'; then
-  LIBOMP=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/aarch64/libomp.so' | head -n1)
+# Shared-library dependencies. Note: never pipe into `grep -q` here; with pipefail the writer can
+# die of SIGPIPE when grep exits early, which made this check silently skip libomp.so on macOS.
+READELF="$NDK_BIN/llvm-readelf"
+[[ -x "$READELF" ]] || { echo "llvm-readelf not found at $READELF" >&2; exit 1; }
+needed_libs() {
+  "$READELF" -d "$OUT_DIR/li-bench" "$OUT_DIR"/*.so 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | sort -u
+}
+
+# If the NDK linked OpenMP dynamically (it does for the ggml CPU backends), ship its runtime too.
+if [[ " $(needed_libs | tr '\n' ' ') " == *" libomp.so "* ]]; then
+  LIBOMP=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/aarch64/libomp.so' 2>/dev/null | head -n1 || true)
   [[ -n "$LIBOMP" ]] || { echo "libomp.so is needed but was not found in the NDK" >&2; exit 1; }
   cp "$LIBOMP" "$OUT_DIR/"
 fi
@@ -130,6 +137,21 @@ for lib in libllama.so libggml.so libggml-base.so libsherpa-onnx-c-api.so libonn
 done
 if ! ls "$OUT_DIR"/libggml-cpu*.so >/dev/null 2>&1; then
   echo "no CPU backend variants (libggml-cpu*.so) in $OUT_DIR" >&2
+  exit 1
+fi
+
+# Every library the program or a bundled library needs must be in the bundle or be one of
+# Android's public system libraries; otherwise it fails on the tablet with "library not found".
+SYSTEM_LIBS=" libc.so libm.so libdl.so liblog.so libandroid.so libz.so libstdc++.so libjnigraphics.so \
+libEGL.so libGLESv1_CM.so libGLESv2.so libGLESv3.so libOpenSLES.so libOpenMAXAL.so libmediandk.so \
+libvulkan.so libnativewindow.so libsync.so libcamera2ndk.so libneuralnetworks.so libaaudio.so \
+libamidi.so libbinder_ndk.so "
+missing=()
+while IFS= read -r lib; do
+  [[ -z "$lib" || -f "$OUT_DIR/$lib" || "$SYSTEM_LIBS" == *" $lib "* ]] || missing+=("$lib")
+done < <(needed_libs)
+if (( ${#missing[@]} )); then
+  echo "bundle is missing libraries that the binaries need: ${missing[*]}" >&2
   exit 1
 fi
 

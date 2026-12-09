@@ -483,7 +483,7 @@ class LiveController(private val app: App) {
                     }
                     throw kotlinx.coroutines.CancellationException("start cancelled")
                 }
-                app.llm.warmUpTranslator(glossaryText)
+                app.llm.warmUpTranslator()
                 sessionJob = scope.launch {
                     try {
                         processAudio(
@@ -1351,9 +1351,9 @@ class LiveController(private val app: App) {
             // 本地模型版本和线程跟随当前设置，避免旧任务把刚加载的新模型又换回去。
             val cfg = if (job.settings.llmMode == SettingsData.MODE_API) job.settings
             else job.settings.copy(modelVariant = settings.modelVariant, llmThreads = settings.llmThreads)
-            // 按设置提取当前句之前的 N 句原文作为轻量上下文，显著提升代词与跨句连贯度，
-            // 且上下文放在 user 消息中，不破坏 System Prompt + 术语表的 KV Prefix Cache。
-            val ctxCount = settings.translationContext.coerceIn(0, 3)
+            // 只有 API 翻译按设置带上前 N 句原文；内置 Hy-MT2 用官方模板只翻当前句
+            // （带前文会把上一句再翻一遍，也更慢，2026-12-09 平板实测）。
+            val ctxCount = if (cfg.llmMode == SettingsData.MODE_API) settings.translationContext.coerceIn(0, 3) else 0
             val prevContext = if (ctxCount > 0 && _state.value.sessionId == job.sessionId) {
                 val segs = _state.value.segments
                 val idx = segs.indexOfLast { it.id == job.segmentId }

@@ -474,7 +474,7 @@ fun SettingsScreen(
                                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                                     ChoiceCard(
                                                         title = "Q4_K_M · 1.1GB",
-                                                        subtitle = "推荐 · 质量与速度均衡",
+                                                        subtitle = "推荐 · 更快、译文更稳",
                                                         selected = settings.modelVariant == "q4",
                                                         modifier = Modifier.weight(1f),
                                                         enabled = !liveBusy && !evalBusy && !selfTestBusy,
@@ -486,7 +486,7 @@ fun SettingsScreen(
                                                     }
                                                     ChoiceCard(
                                                         title = "三元 QAT · 440MB",
-                                                        subtitle = "官方 1.25bit · 提速省内存",
+                                                        subtitle = "官方 1.25bit · 省内存，但比 Q4 慢",
                                                         selected = settings.modelVariant == "q2",
                                                         modifier = Modifier.weight(1f),
                                                         enabled = !liveBusy && !evalBusy && !selfTestBusy,
@@ -727,22 +727,25 @@ fun SettingsScreen(
                                                     },
                                                 )
                                             }
-                                            Spacer(Modifier.height(12.dp))
-                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                            Spacer(Modifier.height(8.dp))
-                                            SliderRow(
-                                                title = "翻译上下文参考",
-                                                valueText = if (settings.translationContext == 0) "关闭（最快）" else "参考前 ${settings.translationContext} 句",
-                                                value = settings.translationContext.toFloat(),
-                                                range = 0f..3f,
-                                                steps = 2,
-                                                onChange = { v -> app.settings.update { it.copy(translationContext = v.toInt().coerceIn(0, 3)) } },
-                                            )
-                                            Text(
-                                                "把最近几句原文作为语境参考，减少代词翻错；默认 1 句兼顾连贯与速度。",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
+                                            // 内置 Hy-MT2 用官方模板、不带前文，这个选项只对 API 翻译有意义。
+                                            if (settings.llmMode == SettingsData.MODE_API) {
+                                                Spacer(Modifier.height(12.dp))
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                                Spacer(Modifier.height(8.dp))
+                                                SliderRow(
+                                                    title = "翻译上下文参考",
+                                                    valueText = if (settings.translationContext == 0) "关闭（最快）" else "参考前 ${settings.translationContext} 句",
+                                                    value = settings.translationContext.toFloat(),
+                                                    range = 0f..3f,
+                                                    steps = 2,
+                                                    onChange = { v -> app.settings.update { it.copy(translationContext = v.toInt().coerceIn(0, 3)) } },
+                                                )
+                                                Text(
+                                                    "把最近几句原文发给 API 作为语境参考，可减少代词翻错，但每句更慢；默认关闭。内置模型始终只翻译当前这一句。",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                     }
                                     item {

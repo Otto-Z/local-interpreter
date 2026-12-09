@@ -13,8 +13,8 @@ android {
         applicationId = "com.localinterpreter.tablet"
         minSdk = 29
         targetSdk = 34
-        versionCode = 20
-        versionName = "2.5.1"
+        versionCode = 22
+        versionName = "2.5.3"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -123,4 +123,5 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }

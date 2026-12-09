@@ -1959,7 +1959,7 @@ private suspend fun runSelfTest(context: android.content.Context, app: App): Str
     }
 }
 
-private fun readWav(context: android.content.Context, asset: String): FloatArray {
+internal fun readWav(context: android.content.Context, asset: String): FloatArray {
     return try {
         val bytes = context.assets.open(asset).readBytes()
         var pos = 12

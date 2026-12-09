@@ -259,6 +259,17 @@ private suspend fun <T> runCancellableBlocking(onCancel: () -> Unit, block: () -
         }
     }
 
+/** 把 [LlamaNative.lastStats] 格式化成一行诊断日志。 */
+fun formatStats(st: LongArray): String {
+    val newTokens = st[0] - st[1]
+    val prefillMs = st[2] / 1000
+    val decodeMs = st[4] / 1000
+    val pps = if (st[2] > 0) newTokens * 1_000_000.0 / st[2] else 0.0
+    val tps = if (st[4] > 0) st[3] * 1_000_000.0 / st[4] else 0.0
+    return "prompt=${st[0]}(缓存${st[1]}) prefill=${prefillMs}ms(%.0f tok/s) gen=${st[3]} decode=${decodeMs}ms(%.1f tok/s) 首字=${st[5] / 1000}ms"
+        .let { String.format(java.util.Locale.US, it, pps, tps) }
+}
+
 private data class ThreadBench(val threads: Int, val firstMs: Long, val totalMs: Long)
 
 private data class SpeedSample(val firstMs: Long, val totalMs: Long)
@@ -275,6 +286,10 @@ class LocalLlm(
     val threads: Int,
     val label: String,
     val useGpu: Boolean = false,
+    /** 推理线程允许使用的核（位掩码，0 = 交给系统调度）。 */
+    val cpuMask: Long = 0L,
+    /** prefill 线程数，0 = 由原生层按 [threads] 决定。 */
+    val threadsBatch: Int = 0,
 ) {
     private val mutex = Mutex()
     private val lifecycleLock = Any()
@@ -291,6 +306,9 @@ class LocalLlm(
         private set
     // 第一次 GPU 生成顺利结束前一直挂着崩溃保护标记（见 GpuGuard）。
     @Volatile private var gpuVerified = false
+    /** 上一次生成的耗时统计，格式见 [LlamaNative.lastStats]。 */
+    @Volatile var lastStats: LongArray? = null
+        private set
 
     suspend fun ensureLoaded(): Boolean = mutex.withLock {
         if (closed) return false
@@ -321,7 +339,8 @@ class LocalLlm(
             try {
                 LlamaNative.ensureBackend(libDir)
                 if (gpuLayers > 0) GpuGuard.arm(App.instance, "把翻译模型放进 GPU")
-                val n = LlamaNative.load(path.absolutePath, contextSize, threads, gpuLayers)
+                val n = LlamaNative.load(path.absolutePath, contextSize, threads, gpuLayers, threadsBatch)
+                if (cpuMask != 0L) n?.setThreadPolicy(cpuMask, 0)
                 onGpu = (n?.gpuLayers ?: 0) > 0
                 if (onGpu) {
                     // 编译和显存都过了，最后一道坎是第一次在 GPU 上真正跑 kernel。
@@ -403,6 +422,10 @@ class LocalLlm(
                         n.generate(system, user, maxTokens, temperature) { piece ->
                             if (job?.isCancelled == true) n.cancel()
                             onToken?.invoke(piece)
+                        }.also {
+                            val st = n.lastStats()
+                            lastStats = st
+                            if (st != null && st[0] > 0) AppLog.d("LLM", "$label 推理 ${formatStats(st)}")
                         }
                     } finally {
                         // 能走到这里说明进程没被 GPU 驱动带崩：撤掉崩溃保护标记。

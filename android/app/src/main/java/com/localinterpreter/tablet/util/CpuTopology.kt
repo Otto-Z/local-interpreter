@@ -43,6 +43,22 @@ object CpuTopology {
         return Info(cores, null, "unknown")
     }
 
+    /**
+     * 性能核（大核/超大核）的位掩码，例如骁龙 8 Gen 2 为 0xF8（cpu3–7）。读不到拓扑时返回 0（不绑核）。
+     * 按 cpu_capacity 判断；离线的核（被系统临时关掉）也算在内，负载上来时它们会重新上线。
+     */
+    fun performanceMask(): Long {
+        val cores = info.cores.coerceAtMost(64)
+        val capacity = (0 until cores).map { readLong("/sys/devices/system/cpu/cpu$it/cpu_capacity") }
+        if (capacity.any { it == null }) return 0L
+        val values = capacity.filterNotNull()
+        val max = values.maxOrNull() ?: return 0L
+        var mask = 0L
+        values.forEachIndexed { i, v -> if (v >= max * 0.6) mask = mask or (1L shl i) }
+        // 全是同一档核（没有大小核之分）时绑核没有意义。
+        return if (mask == (1L shl cores) - 1) 0L else mask
+    }
+
     /** 自动选线程时要实测的线程数：常用档位 + 性能核数 + 当前值，去重后从小到大。 */
     fun threadCandidates(current: Int): List<Int> {
         val i = info

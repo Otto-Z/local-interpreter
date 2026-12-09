@@ -95,6 +95,12 @@ target_link_libraries(llama-jni
         android
         log)
 
+# The JNI layer places ggml's OpenMP compute team on chosen cores (see apply_thread_policy).
+find_package(OpenMP)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(llama-jni OpenMP::OpenMP_CXX)
+endif()
+
 if (LOCAL_ENABLE_OPENCL)
     target_compile_definitions(llama-jni PRIVATE
             LOCAL_OPENCL_MODULE="lib${LOCAL_OPENCL_MODULE_NAME}.so")

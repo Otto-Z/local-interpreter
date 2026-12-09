@@ -8,6 +8,9 @@ members = [
     "core/crates/core-pipeline",
     "core/crates/core-sync",
     "core/crates/core-ffi",
+    "core/crates/llama-sys",
+    "core/crates/core-llama",
+    "core/crates/li-bench",
     "cloud",
 ]
 
@@ -48,3 +51,5 @@ core-dsp = { path = "core/crates/core-dsp" }
 core-inference = { path = "core/crates/core-inference" }
 core-pipeline = { path = "core/crates/core-pipeline" }
 core-sync = { path = "core/crates/core-sync" }
+llama-sys = { path = "core/crates/llama-sys" }
+core-llama = { path = "core/crates/core-llama" }

@@ -1,0 +1,15 @@
+[package]
+name = "core-llama"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe in-process llama.cpp engine: prefix KV-cache reuse, streaming, cancellation, foreground priority."
+
+[dependencies]
+llama-sys.workspace = true
+minijinja = { version = "2.24", features = ["json", "loop_controls"] }
+minijinja-contrib = { version = "2.24", features = ["pycompat"] }
+serde_json.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "llama-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Raw bindings to the vendored llama.cpp (android/vendor/llama.cpp), built with CMake."
+links = "llama"
+build = "build.rs"
+
+[dependencies]
+
+[build-dependencies]
+cmake = "0.1"

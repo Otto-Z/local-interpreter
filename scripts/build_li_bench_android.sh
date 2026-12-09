@@ -13,8 +13,8 @@ set -euo pipefail
 #     silero_vad.onnx test_zh.wav  VAD model and test recording bundled with the app
 #     run.sh                       sets LD_LIBRARY_PATH and --lib-dir, passes the rest through
 #
-# Prerequisites: Android NDK (ANDROID_NDK_HOME), `rustup target add aarch64-linux-android`,
-# `cargo install cargo-ndk`. See core/crates/li-bench/README.md for the adb steps.
+# Prerequisites: Android NDK (ANDROID_NDK_HOME), `rustup target add aarch64-linux-android`, python3.
+# See core/crates/li-bench/README.md for the adb steps.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -46,10 +46,21 @@ touch "$OUT_DIR/$MARKER"
 
 rustup target add aarch64-linux-android >/dev/null 2>&1 || true
 
+# Plain cargo with the NDK's clang (cargo-ndk would swallow the JSON messages read below).
+HOST_TAG=$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" | head -n1)
+NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+NDK_CLANG="$NDK_BIN/aarch64-linux-android${API_LEVEL}-clang"
+[[ -x "$NDK_CLANG" ]] || { echo "NDK clang not found: $NDK_CLANG" >&2; exit 1; }
+export CC_aarch64_linux_android="$NDK_CLANG"
+export CXX_aarch64_linux_android="${NDK_CLANG}++"
+export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_CLANG"
+
 echo "==> Building li-bench + llama.cpp for arm64-v8a (API ${API_LEVEL})..."
 CARGO_JSON="$(mktemp)"
 trap 'rm -f "$CARGO_JSON"' EXIT
-cargo ndk -t arm64-v8a -P "$API_LEVEL" build --release -p li-bench \
+cargo build --target aarch64-linux-android --release -p li-bench \
   --message-format=json-render-diagnostics > "$CARGO_JSON"
 
 cp target/aarch64-linux-android/release/li-bench "$OUT_DIR/"

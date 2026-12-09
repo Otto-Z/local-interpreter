@@ -128,8 +128,6 @@ jobs:
           yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "^4" --locked
       - name: Build and stage li-bench + llama.cpp libraries
         run: |
           chmod +x scripts/build_li_bench_android.sh

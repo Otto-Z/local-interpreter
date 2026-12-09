@@ -23,7 +23,7 @@
 - `libsherpa-onnx-c-api.so`、`libonnxruntime.so`：和 App 里是同一份文件（sherpa-onnx v2.0.1）；
 - `silero_vad.onnx`、`test_zh.wav`：App 自带的 VAD 模型和测试录音。
 
-**自己编译：** 需要 Android NDK（CI 用 27.2.12479018）、`rustup target add aarch64-linux-android`、`cargo install cargo-ndk`。
+**自己编译：** 需要 Android NDK（CI 用 27.2.12479018）、`rustup target add aarch64-linux-android` 和 python3。
 
 ```bash
 export ANDROID_NDK_HOME=~/Library/Android/sdk/ndk/27.2.12479018   # 按自己的路径改

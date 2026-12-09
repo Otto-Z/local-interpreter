@@ -15,6 +15,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod asr;
+
 use core_llama::prompts::hy_mt2_translation;
 use core_llama::{ChatPrompt, GenerateParams, Generation, LlamaModel, ModelConfig};
 use serde_json::json;
@@ -68,6 +70,7 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "usage: li-bench --model FILE.gguf [options]\n\
+         \x20      li-bench asr --sensevoice DIR [options]   (speech recognition; see `li-bench asr --help`)\n\
          \n\
          --lib-dir DIR          directory with the ggml backend .so files (Android)\n\
          --threads 3,4,5        decode thread counts to test (default 4)\n\
@@ -244,11 +247,15 @@ fn percentile(xs: &[f64], p: f64) -> f64 {
 }
 
 fn main() {
-    let args = parse_args();
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+    if std::env::args().nth(1).as_deref() == Some("asr") {
+        asr::run(std::env::args().skip(2));
+        return;
+    }
+    let args = parse_args();
 
     core_llama::init_backend(args.lib_dir.as_deref());
     println!("backend: {}", core_llama::backend_summary());

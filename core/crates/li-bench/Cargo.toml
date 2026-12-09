@@ -3,13 +3,14 @@ name = "li-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Command-line translation speed test for the Rust llama engine (runs on the tablet over adb)."
+description = "Command-line speed test for the Rust translation (llama.cpp) and speech recognition (sherpa-onnx) engines; runs on the tablet over adb."
 
 [[bin]]
 name = "li-bench"
 path = "src/main.rs"
 
 [dependencies]
+core-asr.workspace = true
 core-llama.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "core-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Speech recognition (SenseVoice), voice activity detection (Silero) and speaker embeddings through the sherpa-onnx C API."
+
+[dependencies]
+libloading = "0.8"
+thiserror.workspace = true
+tracing.workspace = true

@@ -8,6 +8,9 @@ set -euo pipefail
 #     li-bench                     the test program
 #     libllama.so libggml*.so      llama.cpp, including every CPU variant (dotprod / i8mm / sve ...)
 #     libc++_shared.so             C++ runtime from the NDK
+#     libsherpa-onnx-c-api.so      speech recognition (sherpa-onnx v2.0.1, the same files the app
+#     libonnxruntime.so            ships, from android/vendor/sherpa)
+#     silero_vad.onnx test_zh.wav  VAD model and test recording bundled with the app
 #     run.sh                       sets LD_LIBRARY_PATH and --lib-dir, passes the rest through
 #
 # Prerequisites: Android NDK (ANDROID_NDK_HOME), `rustup target add aarch64-linux-android`,
@@ -40,6 +43,11 @@ if [[ -z "$LIBCXX" ]]; then
 fi
 cp "$LIBCXX" "$OUT_DIR/"
 
+# Speech recognition: the app's sherpa-onnx libraries plus its bundled VAD model and test recording.
+SHERPA_DIR="$ROOT_DIR/android/vendor/sherpa/jniLibs/arm64-v8a"
+cp "$SHERPA_DIR/libsherpa-onnx-c-api.so" "$SHERPA_DIR/libonnxruntime.so" "$OUT_DIR/"
+cp "$ROOT_DIR/android/app/src/main/assets/silero_vad.onnx" "$ROOT_DIR/android/app/src/main/assets/test_zh.wav" "$OUT_DIR/"
+
 # If the NDK linked OpenMP dynamically, ship its runtime too.
 READELF=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf -type f -o -name llvm-readelf -type l | head -n1)
 if [[ -n "$READELF" ]] && "$READELF" -d "$OUT_DIR"/*.so 2>/dev/null | grep -q 'NEEDED.*libomp\.so'; then
@@ -50,14 +58,20 @@ fi
 
 cat > "$OUT_DIR/run.sh" <<'EOF'
 #!/system/bin/sh
-# Usage (on the device): sh run.sh --model /data/local/tmp/li/model.gguf [li-bench options]
+# Usage (on the device):
+#   sh run.sh --model /data/local/tmp/li/model.gguf [options]      translation speed
+#   sh run.sh asr --sensevoice /data/local/tmp/li/sensevoice [options]  speech recognition speed
 DIR=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ "$1" = "asr" ]; then
+  shift
+  exec "$DIR/li-bench" asr --lib-dir "$DIR" "$@"
+fi
 exec "$DIR/li-bench" --lib-dir "$DIR" "$@"
 EOF
 chmod +x "$OUT_DIR/li-bench" "$OUT_DIR/run.sh"
 
-for lib in libllama.so libggml.so libggml-base.so; do
+for lib in libllama.so libggml.so libggml-base.so libsherpa-onnx-c-api.so libonnxruntime.so; do
   [[ -f "$OUT_DIR/$lib" ]] || { echo "missing $lib in $OUT_DIR" >&2; exit 1; }
 done
 if ! ls "$OUT_DIR"/libggml-cpu*.so >/dev/null 2>&1; then

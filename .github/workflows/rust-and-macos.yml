@@ -12,6 +12,8 @@ on:
       - "scripts/**"
       - "tools/make_tiny_gguf.py"
       - "android/vendor/llama.cpp/**"
+      - "android/vendor/sherpa/**"
+      - "android/app/src/main/assets/**"
       - ".github/workflows/rust-and-macos.yml"
   pull_request:
     paths:
@@ -23,6 +25,8 @@ on:
       - "scripts/**"
       - "tools/make_tiny_gguf.py"
       - "android/vendor/llama.cpp/**"
+      - "android/vendor/sherpa/**"
+      - "android/app/src/main/assets/**"
       - ".github/workflows/rust-and-macos.yml"
   workflow_dispatch:
     inputs:
@@ -59,13 +63,42 @@ jobs:
           python3 -m pip install --quiet "numpy<3"
           python3 tools/make_tiny_gguf.py "$RUNNER_TEMP/tiny-qwen2.gguf"
           echo "LI_TINY_GGUF=$RUNNER_TEMP/tiny-qwen2.gguf" >> "$GITHUB_ENV"
+      - name: Fetch sherpa-onnx v2.0.1 (Linux x64, same release as the Android libraries)
+        run: |
+          mkdir -p "$RUNNER_TEMP/sherpa-dl" "$RUNNER_TEMP/sherpa"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sherpa-dl/lib.tar.bz2" \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-linux-x64-shared-lib.tar.bz2
+          echo "532c45bbd41036d83cd70606797529aa8086c2053395a58967736c727625b120  $RUNNER_TEMP/sherpa-dl/lib.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/sherpa-dl/lib.tar.bz2" -C "$RUNNER_TEMP/sherpa" --strip-components=1
+          echo "SHERPA_ONNX_LIB=$RUNNER_TEMP/sherpa/lib" >> "$GITHUB_ENV"
+      - name: Cache SenseVoice model
+        id: sensevoice-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sensevoice
+          key: sensevoice-int8-2024-07-17-7d1efa21
+      - name: Fetch SenseVoice model (int8, 2024-07-17)
+        if: steps.sensevoice-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/sv-dl" "$RUNNER_TEMP/sensevoice"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sv-dl/sv.tar.bz2" \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+          echo "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  $RUNNER_TEMP/sv-dl/sv.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/sv-dl/sv.tar.bz2" -C "$RUNNER_TEMP/sensevoice" --strip-components=1
+          rm -rf "$RUNNER_TEMP/sv-dl"
+      - name: Point the speech tests at the model
+        run: echo "SENSEVOICE_DIR=$RUNNER_TEMP/sensevoice" >> "$GITHUB_ENV"
       - name: Run Workspace Unit & Multi-Device E2E Sync Tests
         run: cargo test --workspace
-      - name: Smoke-test li-bench on the tiny model
+      - name: Smoke-test li-bench (translation on the tiny model, recognition on SenseVoice)
         run: |
           cargo run --release -p li-bench -- --model "$LI_TINY_GGUF" \
             --threads 2 --prompt both --quiet --json "$RUNNER_TEMP/bench.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d, 'empty bench output'" "$RUNNER_TEMP/bench.json"
+          cargo run --release -p li-bench -- asr --lib-dir "$SHERPA_ONNX_LIB" --sensevoice "$SENSEVOICE_DIR" \
+            --wav android/app/src/main/assets/test_zh.wav --vad android/app/src/main/assets/silero_vad.onnx \
+            --threads 2 --json "$RUNNER_TEMP/asr.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); r=d['results']; assert r and all(x['text'] for x in r), d" "$RUNNER_TEMP/asr.json"
       - name: Verify UniFFI Swift & Kotlin Binding Generation
         run: |
           cargo build -p core-ffi

@@ -11,6 +11,7 @@ members = [
     "core/crates/llama-sys",
     "core/crates/core-llama",
     "core/crates/li-bench",
+    "core/crates/core-asr",
     "cloud",
 ]
 
@@ -53,3 +54,4 @@ core-pipeline = { path = "core/crates/core-pipeline" }
 core-sync = { path = "core/crates/core-sync" }
 llama-sys = { path = "core/crates/llama-sys" }
 core-llama = { path = "core/crates/core-llama" }
+core-asr = { path = "core/crates/core-asr" }

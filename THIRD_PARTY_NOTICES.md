@@ -7,7 +7,7 @@ Local Interpreter incorporates or downloads the following third-party open-sourc
 | Component | Location | License | Upstream |
 |---|---|---|---|
 | **llama.cpp / ggml** (with PR #19357 Q2_0C & PR #22836 STQ1_0 patches) | `android/vendor/llama.cpp` | MIT | https://github.com/ggml-org/llama.cpp |
-| **sherpa-onnx** (JNI bindings & ARM64 runtime) | `android/app/src/main/java/com/k2fsa/sherpa/onnx`, `android/app/src/main/jniLibs/arm64-v8a` | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
+| **sherpa-onnx** v2.0.1 (JNI bindings, C API header & Android runtime) | `android/app/src/main/java/com/k2fsa/sherpa/onnx`, `android/app/src/main/jniLibs/arm64-v8a`, `android/vendor/sherpa` | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
 | **Silero VAD** (`silero_vad.onnx`) | `android/app/src/main/assets/silero_vad.onnx` | MIT | https://github.com/snakers4/silero-vad |
 | **3D-Speaker CAM++** (`speaker_campplus.onnx`) | `android/app/src/main/assets/speaker_campplus.onnx` | Apache-2.0 | https://github.com/modelscope/3D-Speaker |
 | **PDFBox-Android** | Gradle dependency (`com.tom-roush:pdfbox-android`) | Apache-2.0 | https://github.com/TomRoush/PdfBox-Android |

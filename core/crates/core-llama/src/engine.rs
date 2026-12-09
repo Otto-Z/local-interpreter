@@ -573,12 +573,14 @@ impl LlamaModel {
             };
             if rc != 0 {
                 cancelled = self.cancel.load(Ordering::Relaxed);
-                if !cancelled {
-                    tracing::error!(target: "llama", "token decode failed: {rc}");
-                }
                 // Keep the intact prompt so the next call still hits the cache.
                 let keep = inner.cached.len();
                 inner.truncate_cache_to(keep);
+                if !cancelled {
+                    // A real failure: don't hand back a truncated translation as if it were complete.
+                    tracing::error!(target: "llama", "token decode failed: {rc}");
+                    return Err(LlamaError::Decode(rc));
+                }
                 break;
             }
             n_past += 1;

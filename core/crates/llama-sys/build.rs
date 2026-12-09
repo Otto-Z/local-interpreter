@@ -4,7 +4,9 @@
 //! * Android: shared libraries with `GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS`, exactly like the
 //!   current `llama-jni` build, so the fastest CPU kernels (i8mm / dotprod / sve) are picked at
 //!   runtime by `ggml_backend_load_all_from_path`. The `.so` files must ship next to the app's
-//!   native libraries; set `LLAMA_SYS_COPY_LIBS_TO=<dir>` to have them copied there.
+//!   native libraries. Packaging scripts find them in this build script's `out_dir` (`lib/` and
+//!   `bin/`), reported by `cargo build --message-format=json` even when the build is cached; see
+//!   `scripts/build_li_bench_android.sh`.
 //! * macOS / iOS: static libraries with Metal (shaders embedded) and Accelerate.
 //! * Other hosts (Linux / Windows dev machines, CI tests): static CPU-only build. Set
 //!   `LLAMA_SYS_NATIVE=0` to build without `-march=native`.
@@ -12,8 +14,7 @@
 //! `LLAMA_CPP_DIR` overrides the source directory.
 
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -29,7 +30,6 @@ fn main() {
 
     for var in [
         "LLAMA_CPP_DIR",
-        "LLAMA_SYS_COPY_LIBS_TO",
         "LLAMA_SYS_NATIVE",
         "LLAMA_SYS_SHARED",
         "ANDROID_NDK_HOME",
@@ -123,23 +123,18 @@ fn main() {
     }
 
     let dst = cfg.build();
-    let mut lib_dirs = Vec::new();
     for sub in ["lib", "lib64", "bin"] {
         let dir = dst.join(sub);
         if dir.is_dir() {
             println!("cargo:rustc-link-search=native={}", dir.display());
-            lib_dirs.push(dir);
         }
     }
-    // Exposed to dependents as DEP_LLAMA_LIB_DIR (packaging scripts copy the shared libraries from here).
+    // Exposed to dependents as DEP_LLAMA_LIB_DIR.
     println!("cargo:lib_dir={}", dst.join("lib").display());
 
     if shared {
         for lib in ["llama", "ggml", "ggml-base"] {
             println!("cargo:rustc-link-lib=dylib={lib}");
-        }
-        if let Ok(out) = env::var("LLAMA_SYS_COPY_LIBS_TO") {
-            copy_shared_libs(&lib_dirs, Path::new(&out));
         }
         return;
     }
@@ -181,26 +176,4 @@ fn android_ndk_dir() -> PathBuf {
         }
     }
     panic!("building llama-sys for Android needs ANDROID_NDK_HOME (or ANDROID_NDK_ROOT) pointing at an NDK");
-}
-
-fn copy_shared_libs(dirs: &[PathBuf], out: &Path) {
-    fs::create_dir_all(out).expect("create LLAMA_SYS_COPY_LIBS_TO");
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_so = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".so"));
-            if is_so && path.is_file() {
-                let target = out.join(path.file_name().unwrap());
-                fs::copy(&path, &target).unwrap_or_else(|e| {
-                    panic!("copy {} -> {}: {e}", path.display(), target.display())
-                });
-            }
-        }
-    }
 }

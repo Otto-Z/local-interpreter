@@ -8,7 +8,8 @@
 //!   `SHERPA_ONNX_LIB` and skip otherwise.
 //!
 //! The bindings in [`sys`] are generated from the v2.0.1 header by `scripts/gen_sherpa_bindings.sh`;
-//! the libraries must come from the same release because the config structs are passed by layout.
+//! the libraries must come from the same release because the config structs are passed by layout,
+//! so [`Sherpa::load`] refuses any other version.
 
 use std::ffi::{CStr, CString, OsString};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,11 @@ pub enum AsrError {
         #[source]
         source: libloading::Error,
     },
+    #[error(
+        "{path} is sherpa-onnx {found}, but the bindings are for {}; use the matching release",
+        SHERPA_ONNX_VERSION
+    )]
+    VersionMismatch { path: String, found: String },
     #[error("model file not found: {0}")]
     ModelNotFound(PathBuf),
     #[error("sherpa-onnx rejected the {0} configuration (see its log output for the reason)")]
@@ -129,18 +135,20 @@ impl Sherpa {
             _onnxruntime: onnxruntime,
             source,
         };
+        // The config structs are passed by layout and sherpa-onnx adds fields between releases, so a
+        // different release could misread them. Refuse it instead of risking memory corruption.
         let version = sherpa.version();
         if version != SHERPA_ONNX_VERSION {
-            tracing::warn!(
-                "sherpa-onnx {version} loaded, bindings are for {SHERPA_ONNX_VERSION}; config layouts may differ"
-            );
-        } else {
-            tracing::info!(
-                "sherpa-onnx {version} ({}) loaded from {}",
-                sherpa.git_sha1(),
-                sherpa.source
-            );
+            return Err(AsrError::VersionMismatch {
+                path: sherpa.source.clone(),
+                found: version,
+            });
         }
+        tracing::info!(
+            "sherpa-onnx {version} ({}) loaded from {}",
+            sherpa.git_sha1(),
+            sherpa.source
+        );
         Ok(Arc::new(sherpa))
     }
 

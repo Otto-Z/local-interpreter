@@ -311,6 +311,7 @@ fn main() {
                     // Warm-up (not counted): pages the weights in and fills the template prefix cache.
                     let _ = run_one(&model, style, &sentences[0], None, src, tgt);
                     let mut totals = Vec::new();
+                    let mut firsts = Vec::new();
                     let mut prefills = Vec::new();
                     let mut prefill_tps = Vec::new();
                     let mut decode_tps = Vec::new();
@@ -319,15 +320,21 @@ fn main() {
                         for s in &sentences {
                             let g = run_one(&model, style, s, prev, src, tgt);
                             let st = &g.stats;
+                            // First visible text: what the user waits for before subtitles start moving.
+                            let first_ms = st.first_piece.map(|d| d.as_secs_f64() * 1000.0);
                             totals.push(st.total.as_secs_f64() * 1000.0);
+                            if let Some(ms) = first_ms {
+                                firsts.push(ms);
+                            }
                             prefills.push(st.prefill.as_secs_f64() * 1000.0);
                             prefill_tps.push(st.prefill_tokens_per_sec());
                             decode_tps.push(st.decode_tokens_per_sec());
                             if !args.quiet {
                                 println!(
-                                    "[{style:?} {src}->{tgt} run {}] total {:>5.0} ms | prefill {:>5.0} ms ({} new + {} cached tok, {:.0} tok/s) | decode {} tok {:.1} tok/s | {}",
+                                    "[{style:?} {src}->{tgt} run {}] total {:>5.0} ms | first text {:>5.0} ms | prefill {:>5.0} ms ({} new + {} cached tok, {:.0} tok/s) | decode {} tok {:.1} tok/s | {}",
                                     run + 1,
                                     st.total.as_secs_f64() * 1000.0,
+                                    first_ms.unwrap_or(f64::NAN),
                                     st.prefill.as_secs_f64() * 1000.0,
                                     st.prompt_tokens - st.reused_tokens,
                                     st.reused_tokens,
@@ -353,16 +360,18 @@ fn main() {
                                 "prefill_ms": st.prefill.as_secs_f64() * 1000.0,
                                 "decode_ms": st.decode.as_secs_f64() * 1000.0,
                                 "total_ms": st.total.as_secs_f64() * 1000.0,
+                                "first_piece_ms": first_ms,
                             }));
                             prev = Some(s);
                         }
                     }
                     let line = format!(
-                        "threads {}/{} {style:?} {src}->{tgt}: mean {:.0} ms, p90 {:.0} ms per sentence | prefill mean {:.0} ms ({:.0} tok/s) | decode {:.1} tok/s",
+                        "threads {}/{} {style:?} {src}->{tgt}: mean {:.0} ms, p90 {:.0} ms per sentence | first text mean {:.0} ms | prefill mean {:.0} ms ({:.0} tok/s) | decode {:.1} tok/s",
                         info.threads,
                         info.batch_threads,
                         mean(&totals),
                         percentile(&totals, 0.9),
+                        mean(&firsts),
                         mean(&prefills),
                         mean(&prefill_tps),
                         mean(&decode_tps),

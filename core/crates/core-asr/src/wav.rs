@@ -49,7 +49,13 @@ pub(crate) fn parse_wav(data: &[u8]) -> std::io::Result<(Vec<f32>, u32)> {
                     i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0
                 }),
                 (3, 32) => frames(bytes, 4, channels, |b| {
-                    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                    // Float WAVs may exceed full scale or hold NaN/inf; the models expect [-1, 1].
+                    let x = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    if x.is_finite() {
+                        x.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 }),
                 _ => {
                     return Err(invalid(
@@ -117,6 +123,16 @@ mod tests {
         }
         let (s, _) = parse_wav(&wav(3, 1, 32, &p)).unwrap();
         assert_eq!(s, vec![0.5, -0.25]);
+    }
+
+    #[test]
+    fn float32_out_of_range_is_sanitised() {
+        let mut p = Vec::new();
+        for s in [1.5f32, -3.0, f32::NAN, f32::INFINITY] {
+            p.extend_from_slice(&s.to_le_bytes());
+        }
+        let (s, _) = parse_wav(&wav(3, 1, 32, &p)).unwrap();
+        assert_eq!(s, vec![1.0, -1.0, 0.0, 0.0]);
     }
 
     #[test]

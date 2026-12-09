@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-compile the li-bench speed test (Rust llama engine) for Android arm64-v8a and stage
+# Cross-compile the li-bench speed test (Rust translation + speech engines) for Android arm64-v8a and stage
 # everything the tablet needs in one folder:
 #
 #   dist/li-bench-android/
@@ -24,17 +24,60 @@ export ANDROID_NDK_HOME
 API_LEVEL="${ANDROID_API_LEVEL:-29}"
 export ANDROID_PLATFORM="android-${API_LEVEL}"
 
+# Output folder: only ever empty a folder that is new, empty, or a bundle this script made.
+MARKER=".li-bench-bundle"
 OUT_DIR="${1:-$ROOT_DIR/dist/li-bench-android}"
-rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+ROOT_REAL="$(pwd -P)"
+case "$ROOT_REAL/" in
+  "$OUT_DIR"/*) echo "refusing to use $OUT_DIR: it is the repository or one of its parent folders" >&2; exit 1 ;;
+esac
+if [[ "$OUT_DIR" == "/" || "$OUT_DIR" == "$(cd ~ && pwd -P)" ]]; then
+  echo "refusing to use $OUT_DIR as the output folder" >&2
+  exit 1
+fi
+if [[ -n "$(ls -A "$OUT_DIR")" && ! -f "$OUT_DIR/$MARKER" ]]; then
+  echo "refusing to empty $OUT_DIR: it is not empty and was not made by this script" >&2
+  exit 1
+fi
+find "$OUT_DIR" -mindepth 1 -delete
+touch "$OUT_DIR/$MARKER"
 
 rustup target add aarch64-linux-android >/dev/null 2>&1 || true
 
 echo "==> Building li-bench + llama.cpp for arm64-v8a (API ${API_LEVEL})..."
-LLAMA_SYS_COPY_LIBS_TO="$OUT_DIR" \
-  cargo ndk -t arm64-v8a -P "$API_LEVEL" build --release -p li-bench
+CARGO_JSON="$(mktemp)"
+trap 'rm -f "$CARGO_JSON"' EXIT
+cargo ndk -t arm64-v8a -P "$API_LEVEL" build --release -p li-bench \
+  --message-format=json-render-diagnostics > "$CARGO_JSON"
 
 cp target/aarch64-linux-android/release/li-bench "$OUT_DIR/"
+
+# llama.cpp's shared libraries live in llama-sys's build-script output folder. Cargo reports that
+# folder in its JSON messages even when the build was cached, so this works on repeat runs too.
+LLAMA_OUT=$(python3 - "$CARGO_JSON" <<'PY'
+import json, sys
+out = ""
+for line in open(sys.argv[1], encoding="utf-8"):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("reason") == "build-script-executed" and "llama-sys" in msg.get("package_id", ""):
+        out = msg["out_dir"]
+print(out)
+PY
+)
+if [[ -z "$LLAMA_OUT" || ! -d "$LLAMA_OUT" ]]; then
+  echo "could not find llama-sys build output in cargo's messages" >&2
+  exit 1
+fi
+for sub in lib lib64 bin; do
+  if [[ -d "$LLAMA_OUT/$sub" ]]; then
+    find "$LLAMA_OUT/$sub" -maxdepth 1 -type f -name '*.so' -exec cp {} "$OUT_DIR/" \;
+  fi
+done
 
 LIBCXX=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so' | head -n1)
 if [[ -z "$LIBCXX" ]]; then

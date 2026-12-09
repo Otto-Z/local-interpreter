@@ -115,6 +115,18 @@ class MainActivity : ComponentActivity() {
 
     /** 仅可调试安装包：adb 传入 li_bench 参数时在应用进程内跑翻译测速（见 DevBench）。 */
     private fun maybeStartDevBench(intent: Intent?) {
+        intent?.getStringExtra("li_sim")?.let { name ->
+            // 仅可调试安装包：用 WAV 模拟麦克风跑一场同传（见 DevBench.startSimulatedLive）。
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            com.localinterpreter.tablet.llm.DevBench.startSimulatedLive(application as App, this, name) {
+                runOnUiThread {
+                    if (!(application as App).live.state.value.running) {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+            return
+        }
         val spec = intent?.getStringExtra("li_bench") ?: return
         // 测速期间保持亮屏：一旦锁屏，系统会冻结后台进程，测速就停在半路。
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

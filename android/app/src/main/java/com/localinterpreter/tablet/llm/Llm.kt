@@ -646,6 +646,26 @@ class ApiLlm(
         temperature: Float,
         onToken: ((String) -> Unit)? = null,
         stream: Boolean = true,
+    ): String = try {
+        generateOnce(system, user, maxTokens, temperature, onToken, stream, forceDisableThinking = false)
+    } catch (e: ApiTruncatedException) {
+        // 会思考的模型（例如 deepseek-v4.1-flash）可能把很小的 max_tokens 全用在思考上，一个正文字都不剩
+        // （2026-12-09 日志：max_tokens=40 时 reasoning_tokens=40，连续三次空回复）。
+        // 调大额度、并尽量关掉思考，再试一次。
+        if (maxTokens >= 512) throw e
+        val bigger = max(maxTokens * 8, 512)
+        AppLog.d("LLM-API", "输出额度被思考用完（max_tokens=$maxTokens），改用 $bigger 并尝试关闭思考后重试")
+        generateOnce(system, user, bigger, temperature, onToken, stream, forceDisableThinking = true)
+    }
+
+    private suspend fun generateOnce(
+        system: String,
+        user: String,
+        maxTokens: Int,
+        temperature: Float,
+        onToken: ((String) -> Unit)?,
+        stream: Boolean,
+        forceDisableThinking: Boolean,
     ): String {
         val base = normalizeBase(baseUrl)
         if (base.isBlank()) throw RuntimeException("接口地址为空")
@@ -671,7 +691,7 @@ class ApiLlm(
         var lastError: Throwable? = null
         for (url in urls) {
             var nextUrl = false
-            val variants = if (thinkingModel) listOf(true, false) else listOf(false)
+            val variants = if (thinkingModel || forceDisableThinking) listOf(true, false) else listOf(false)
             for (disableThinking in variants) {
                 val request = Request.Builder()
                     .url(url)
@@ -745,6 +765,19 @@ class ApiLlm(
 
     private class ApiHttpException(val code: Int, message: String) : RuntimeException(message)
 
+    /** 没有正文、输出被 max_tokens 截断（通常是额度全被思考用掉）：调大额度重试一次往往就好。 */
+    private class ApiTruncatedException(message: String) : RuntimeException(message)
+
+    /** 非流式响应里 finish_reason=length，或 usage 显示输出的 token 全是思考 token。 */
+    private fun truncatedByLength(whole: String): Boolean = runCatching {
+        val obj = JSONObject(whole.trim())
+        val finish = obj.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason").orEmpty()
+        val usage = obj.optJSONObject("usage")
+        val completion = usage?.optInt("completion_tokens", -1) ?: -1
+        val reasoning = usage?.optJSONObject("completion_tokens_details")?.optInt("reasoning_tokens", -1) ?: -1
+        finish == "length" || (completion > 0 && reasoning >= completion)
+    }.getOrDefault(false)
+
     private fun chatUrls(base: String): List<String> {
         if (base.endsWith("/chat/completions")) return listOf(base)
         val urls = mutableListOf("$base/chat/completions")
@@ -780,6 +813,11 @@ class ApiLlm(
                         }
                 }.getOrNull()
                 AppLog.e("LLM-API", "接口返回空内容：${whole.take(500)}")
+                if (err.isNullOrBlank() && truncatedByLength(whole)) {
+                    throw ApiTruncatedException(
+                        "接口输出为空且被长度上限截断（finish_reason=length 或额度全用在思考上），响应开头：${whole.take(160)}"
+                    )
+                }
                 throw RuntimeException(
                     when {
                         !err.isNullOrBlank() -> "接口返回错误：${err.take(200)}"
@@ -829,6 +867,11 @@ class ApiLlm(
                 return fallback
             }
             AppLog.e("LLM-API", "接口流式返回空内容：${raw.take(500)}")
+            if (serverError == null && finishReason == "length") {
+                throw ApiTruncatedException(
+                    "接口输出为空且被长度上限截断（finish_reason=length），可能 max_tokens 不足或模型把额度用在思考上。"
+                )
+            }
             val message = when {
                 serverError != null -> "接口返回错误：$serverError"
                 finishReason == "content_filter" -> "接口内容被安全策略过滤（content_filter）"
@@ -1654,8 +1697,13 @@ class LlmService(private val app: App) {
         return raw?.let { Think.strip(it) }
     }
 
+    /** 本地助教模型已经加载：只有这时才做内置模式的同音字校对（不再借用翻译模型）。 */
+    fun localCorrectorReady(): Boolean = assistant?.loaded == true
+
     suspend fun correct(text: String, context: String): String? {
         if (text.isBlank()) return null
+        // 校对提示词是中文同音字/错别字修正，原文几乎没有汉字时没有可改的。
+        if (text.count { it in '一'..'鿿' } < 2) return null
         val s = app.settings.value
         val user = "上下文：${context.ifBlank { "（无）" }}\n\n识别文本：$text"
         val raw = try {
@@ -1679,11 +1727,9 @@ class LlmService(private val app: App) {
                         }
                     }
                 } else {
-                    val llm = localTranslator() ?: return null
-                    translatorLock.withLock {
-                        if (!llm.ensureLoaded()) return null
-                        withTimeout(30_000) { llm.generate(Prompts.CORRECT, user, 200, 0.1f) }
-                    }
+                    // 助教模型没加载就不校对：翻译模型（Hy-MT2）不是校对模型，借用它会占住翻译锁十几秒，
+                    // 字幕翻译全得排队，还会把翻译的 KV 前缀缓存冲掉。
+                    return null
                 }
             }
         } catch (_: Throwable) {

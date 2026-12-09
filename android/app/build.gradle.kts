@@ -13,8 +13,8 @@ android {
         applicationId = "com.localinterpreter.tablet"
         minSdk = 29
         targetSdk = 34
-        versionCode = 22
-        versionName = "2.5.3"
+        versionCode = 23
+        versionName = "2.5.4"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

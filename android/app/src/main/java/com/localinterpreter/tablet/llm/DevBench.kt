@@ -73,6 +73,52 @@ object DevBench {
         }
     }
 
+    /**
+     * 用 App 外部文件目录里的 16k 单声道 WAV 当麦克风，按真实时间跑一场同传（设置照用当前的），
+     * 放完再等 10 秒收尾后自动结束；这场不调助教，结束后课次自动删除。用法：
+     *   adb push sim.wav /sdcard/Android/data/com.localinterpreter.tablet/files/sim.wav
+     *   adb shell am start -n com.localinterpreter.tablet/.MainActivity --es li_sim sim.wav
+     * 结果看诊断日志里的 分句/预览识别/最终识别/原文上屏/译文首字 行。
+     */
+    fun startSimulatedLive(app: App, context: android.content.Context, name: String, onDone: () -> Unit) {
+        if (app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return onDone()
+        val file = File(app.getExternalFilesDir(null), name)
+        if (!file.isFile) {
+            AppLog.e("Bench", "模拟麦克风：找不到 $file")
+            return onDone()
+        }
+        if (app.live.state.value.running || app.live.state.value.starting) {
+            AppLog.e("Bench", "模拟麦克风：正在同传，跳过")
+            return onDone()
+        }
+        if (job?.isActive == true) {
+            AppLog.d("Bench", "已有测速在进行，忽略模拟麦克风")
+            return
+        }
+        val durationMs = runCatching {
+            com.localinterpreter.tablet.audio.SimulatedMicCapture.readPcm16Mono16k(file).size / 16L
+        }.getOrElse {
+            AppLog.e("Bench", "模拟麦克风：读不了 $file", it)
+            return onDone()
+        }
+        AppLog.d("Bench", "模拟麦克风开始 file=$name 时长=${durationMs}ms")
+        app.live.start(context, com.localinterpreter.tablet.live.LiveSource.MIC, null, simulatedMic = file)
+        job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                delay(durationMs + 10_000)
+                app.live.stop()
+                var waited = 0
+                while ((app.live.state.value.running || app.live.state.value.stopping) && waited < 600) {
+                    delay(100)
+                    waited++
+                }
+                AppLog.d("Bench", "模拟麦克风结束")
+            } finally {
+                onDone()
+            }
+        }
+    }
+
     private suspend fun run(app: App, spec: String, rounds: Int) {
         if (app.live.state.value.running) {
             AppLog.d("Bench", "正在同传，跳过测速")

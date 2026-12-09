@@ -418,7 +418,7 @@ fun SettingsScreen(
                                             )
                                             SwitchRow(
                                                 title = "上下文同音字校正",
-                                                subtitle = "用翻译模型修正识别同音错字（会增加延迟）；API 模式自动跳过",
+                                                subtitle = "用本地助教模型修正中文同音错字（助教模型没加载或 API 模式时跳过，不占翻译模型）",
                                                 checked = settings.autoCorrect,
                                                 onChange = { v -> app.settings.update { it.copy(autoCorrect = v) } },
                                             )

@@ -23,6 +23,10 @@ data class AsrResult(
     val text: String,
     val lang: String,
     val event: String = "",
+    /** 等识别锁（前一个预览/最终识别还在跑）的毫秒数。 */
+    val waitMs: Long = 0L,
+    /** SenseVoice 解码本身的毫秒数。 */
+    val decodeMs: Long = 0L,
 ) {
     companion object {
         val EMPTY = AsrResult("", "", "")
@@ -129,14 +133,18 @@ class AsrEngine {
         if (isPartial && finalWaiting.get() > 0) return@withContext AsrResult.EMPTY
         if (!ensureLoaded(language)) return@withContext AsrResult.EMPTY
         if (!isPartial) finalWaiting.incrementAndGet()
+        val waitStart = System.nanoTime()
         try {
             synchronized(lock) {
+                val waitMs = (System.nanoTime() - waitStart) / 1_000_000
                 if (isPartial && finalWaiting.get() > 0) return@withContext AsrResult.EMPTY
                 val rec = recognizer ?: return@withContext AsrResult.EMPTY
                 val stream = rec.createStream()
                 try {
+                    val decodeStart = System.nanoTime()
                     stream.acceptWaveform(samples, 16000)
                     rec.decode(stream)
+                    val decodeMs = (System.nanoTime() - decodeStart) / 1_000_000
                     val result = rec.getResult(stream)
                     val cleanText = SPECIAL_TAG_REGEX.replace(result.text, "").trim()
                     val rawLang = result.lang.trim('<', '|', '>', ' ')
@@ -145,6 +153,8 @@ class AsrEngine {
                         text = cleanText,
                         lang = rawLang.ifBlank { if (language != "auto") language else "" },
                         event = rawEvent,
+                        waitMs = waitMs,
+                        decodeMs = decodeMs,
                     )
                 } finally {
                     stream.release()

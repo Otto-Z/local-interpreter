@@ -587,6 +587,7 @@ dependencies = [
  "core-asr",
  "core-live",
  "core-llama",
+ "libc",
 ]
 
 [[package]]

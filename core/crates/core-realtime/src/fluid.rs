@@ -30,6 +30,8 @@ use core_live::{fluid_join, words, FluidPacer, FluidTrigger, PacerChange, Stable
 use core_llama::prompts::{hy_mt2_translation, Term};
 use core_llama::{ChatPrompt, GenerateOptions, GenerateParams, GenerateStats, LlamaModel};
 
+use crate::cpu::{performance_cpus, pin_current_thread};
+
 /// Input sample rate (mono).
 pub const SAMPLE_RATE: u32 = 16_000;
 /// Token budget of one incremental translation (LiveController `FLUID_MAX_TOKENS`).
@@ -65,6 +67,8 @@ pub struct FluidOptions {
     pub max_step: u32,
     /// Shortest time between two pacer changes.
     pub tune_gap_ms: i64,
+    /// Pin the translation thread (and the llama.cpp threads it starts) to the performance cores.
+    pub pin_translator: bool,
     /// Keep the streaming decode time of every chunk in the summary (benchmarks).
     pub keep_decode_times: bool,
 }
@@ -80,6 +84,7 @@ impl Default for FluidOptions {
             step: 3,
             max_step: 5,
             tune_gap_ms: 6_000,
+            pin_translator: true,
             keep_decode_times: false,
         }
     }
@@ -180,6 +185,8 @@ pub struct FluidSummary {
     pub drafts_superseded: usize,
     /// Streaming decode time per processed chunk ([`FluidOptions::keep_decode_times`]).
     pub decode_times: Vec<Duration>,
+    /// Cores the translation thread was pinned to (empty: not pinned).
+    pub translator_cpus: Vec<usize>,
 }
 
 struct IncJob {
@@ -238,7 +245,7 @@ pub struct FluidSession {
     translator: Arc<LlamaModel>,
     audio: Option<JoinHandle<AudioReport>>,
     final_asr: Option<JoinHandle<()>>,
-    translate: Option<JoinHandle<()>>,
+    translate: Option<JoinHandle<Vec<usize>>>,
 }
 
 impl FluidSession {
@@ -351,9 +358,11 @@ impl FluidSession {
         if let Some(h) = self.final_asr.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.translate.take() {
-            let _ = h.join();
-        }
+        let translator_cpus = self
+            .translate
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let report = report.unwrap_or(AudioReport {
             sentences: 0,
             samples: 0,
@@ -366,6 +375,7 @@ impl FluidSession {
             drafts_discarded: self.pipe.discarded.load(Ordering::SeqCst),
             drafts_superseded: self.pipe.superseded.load(Ordering::SeqCst),
             decode_times: report.decode_times,
+            translator_cpus,
         }
     }
 }
@@ -660,7 +670,21 @@ fn next_work(pipe: &Pipe) -> Option<Work> {
     }
 }
 
-fn translate_loop(pipe: &Pipe, sink: &dyn FluidSink, model: &LlamaModel, options: &FluidOptions) {
+/// Returns the cores the thread was pinned to.
+fn translate_loop(
+    pipe: &Pipe,
+    sink: &dyn FluidSink,
+    model: &LlamaModel,
+    options: &FluidOptions,
+) -> Vec<usize> {
+    let mut cpus = if options.pin_translator {
+        performance_cpus()
+    } else {
+        Vec::new()
+    };
+    if !pin_current_thread(&cpus) {
+        cpus.clear();
+    }
     let started = Instant::now();
     let mut prefix = StablePrefix::new();
     let mut prefix_sentence = u64::MAX;
@@ -804,6 +828,7 @@ fn translate_loop(pipe: &Pipe, sink: &dyn FluidSink, model: &LlamaModel, options
             }
         }
     }
+    cpus
 }
 
 #[cfg(test)]

@@ -77,7 +77,7 @@ class FluidBridgeTest {
         val session = engine.startFluid(
             FfiFluidOptions(
                 sourceLang = null, targetLang = null, terms = emptyList(),
-                guess = true, tune = true, step = 3u, maxStep = 5u,
+                guess = true, tune = true, step = 3u, maxStep = 5u, pinTranslator = true,
             ),
             object : FluidListener {
                 override fun onEvent(event: FfiFluidEvent) {
@@ -118,7 +118,8 @@ class FluidBridgeTest {
             )
         )
         assertTrue(t.stats.generatedTokens in 1u..4u)
-        println("bridge ok: ${summary.sentences} sentences, ${events.size} events, backend ${engine.backendSummary()}")
+        println("bridge ok: ${summary.sentences} sentences, ${events.size} events, " +
+            "translator cpus ${summary.translatorCpus}, backend ${engine.backendSummary()}")
         session.close()
         engine.close()
     }

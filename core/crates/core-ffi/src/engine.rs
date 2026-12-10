@@ -138,6 +138,8 @@ pub struct FfiFluidOptions {
     pub tune: bool,
     pub step: u32,
     pub max_step: u32,
+    /// Pin translation to the performance cores (what fixed MIUI's slowdown in the app).
+    pub pin_translator: bool,
 }
 
 impl From<FfiFluidOptions> for FluidOptions {
@@ -150,6 +152,7 @@ impl From<FfiFluidOptions> for FluidOptions {
             tune: o.tune,
             step: o.step,
             max_step: o.max_step,
+            pin_translator: o.pin_translator,
             ..Default::default()
         }
     }
@@ -318,6 +321,8 @@ pub struct FfiFluidSummary {
     pub drafts: u32,
     pub drafts_discarded: u32,
     pub drafts_superseded: u32,
+    /// Cores translation was pinned to (empty: not pinned).
+    pub translator_cpus: Vec<u32>,
 }
 
 impl From<FluidSummary> for FfiFluidSummary {
@@ -328,6 +333,7 @@ impl From<FluidSummary> for FfiFluidSummary {
             drafts: s.drafts as u32,
             drafts_discarded: s.drafts_discarded as u32,
             drafts_superseded: s.drafts_superseded as u32,
+            translator_cpus: s.translator_cpus.iter().map(|&c| c as u32).collect(),
         }
     }
 }
@@ -476,9 +482,10 @@ impl FluidSessionHandle {
     /// The same as 16-bit little-endian PCM bytes, as `AudioRecord` delivers them (a Kotlin
     /// `ByteArray` crosses the bridge without boxing every sample).
     pub fn push_pcm16(&self, pcm16le: Vec<u8>) {
-        let samples = pcm16le
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        let (pairs, _) = pcm16le.as_chunks::<2>();
+        let samples = pairs
+            .iter()
+            .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
             .collect();
         self.push_audio(samples);
     }

@@ -9,3 +9,6 @@ description = "Live interpretation sessions on the local engines: streaming reco
 core-asr.workspace = true
 core-live.workspace = true
 core-llama.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

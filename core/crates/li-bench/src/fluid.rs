@@ -41,6 +41,7 @@ struct FluidArgs {
     tgt: Option<String>,
     draft: bool,
     tune: bool,
+    pin: bool,
     step: u32,
     pause_ms: u32,
     max_sentence: f32,
@@ -64,6 +65,7 @@ fn usage() -> ! {
          --src LANG --tgt LANG  languages (default: guessed from the text; zh<->en)\n\
          --no-draft             no speculative decoding (for A/B runs)\n\
          --no-tune              fixed step, no pacing by translation time\n\
+         --no-pin               don't pin translation to the performance cores\n\
          --step N               words per incremental translation (default 3)\n\
          --pause-ms N           VAD pause that ends a sentence (default 400)\n\
          --max-sentence S       VAD hard cut in seconds (default 8, like the app)\n\
@@ -88,6 +90,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> FluidArgs {
         tgt: None,
         draft: true,
         tune: true,
+        pin: true,
         step: 3,
         pause_ms: 400,
         max_sentence: 8.0,
@@ -117,6 +120,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> FluidArgs {
             "--tgt" => a.tgt = Some(val(&mut it, &arg)),
             "--no-draft" => a.draft = false,
             "--no-tune" => a.tune = false,
+            "--no-pin" => a.pin = false,
             "--step" => a.step = val(&mut it, &arg).parse().unwrap_or_else(|_| usage()),
             "--pause-ms" => a.pause_ms = val(&mut it, &arg).parse().unwrap_or_else(|_| usage()),
             "--max-sentence" => {
@@ -391,6 +395,7 @@ pub fn run(args: impl Iterator<Item = String>) {
         guess: a.draft,
         tune: a.tune,
         step: a.step,
+        pin_translator: a.pin,
         keep_decode_times: true,
         ..Default::default()
     };
@@ -426,6 +431,14 @@ pub fn run(args: impl Iterator<Item = String>) {
     };
     println!();
     println!("sentences (VAD cuts): {}", summary.sentences);
+    if summary.translator_cpus.is_empty() {
+        println!("translation thread: not pinned");
+    } else {
+        println!(
+            "translation thread pinned to cpu {:?}",
+            summary.translator_cpus
+        );
+    }
     println!("                                      median    p90    max   (ms)");
     println!("word spoken  -> source on screen    {}", trio(&st.src_ms));
     println!("words spoken -> translation updated {}", trio(&st.tgt_ms));
@@ -471,6 +484,7 @@ pub fn run(args: impl Iterator<Item = String>) {
         let out = json!({
             "wav": wav.display().to_string(), "speed": a.speed, "model": a.model.display().to_string(),
             "threads": a.threads, "asr_threads": a.asr_threads, "draft": a.draft, "tune": a.tune,
+            "translator_cpus": summary.translator_cpus,
             "sentences": summary.sentences,
             "src_ms": {"median": pct(&st.src_ms, 0.5), "p90": pct(&st.src_ms, 0.9), "max": pct(&st.src_ms, 1.0)},
             "tgt_ms": {"median": pct(&st.tgt_ms, 0.5), "p90": pct(&st.tgt_ms, 0.9), "max": pct(&st.tgt_ms, 1.0)},

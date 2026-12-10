@@ -532,7 +532,10 @@ class LocalLlm(
                 LlamaNative.ensureBackend(libDir)
                 if (gpuLayers > 0) GpuGuard.arm(App.instance, "把翻译模型放进 GPU")
                 val n = LlamaNative.load(path.absolutePath, contextSize, threads, gpuLayers, threadsBatch)
-                if (cpuMask != 0L) n?.setThreadPolicy(cpuMask, 0)
+                if (cpuMask != 0L) {
+                    n?.setThreadPolicy(cpuMask, 0)
+                    AppLog.d("LLM", "$label 计算线程绑核 mask=0x${cpuMask.toString(16)}")
+                }
                 onGpu = (n?.gpuLayers ?: 0) > 0
                 if (onGpu) {
                     // 编译和显存都过了，最后一道坎是第一次在 GPU 上真正跑 kernel。
@@ -1166,7 +1169,12 @@ class LlmService(private val app: App) {
                 val old = translator
                 // 翻译只处理「一句原文 + 可选术语表」，1536 已经宽裕；再大只会让 KV 分配/拷贝变慢。
                 // prefill 也用同样的线程数：骁龙 8 Gen 2 实测 4/4 最快，原生层默认的 prefill 6 线程反而慢。
-                translator = LocalLlm(file, 1536, s.llmThreads, "Hy-MT2", gpu, threadsBatch = s.llmThreads)
+                // 计算线程每次推理都绑到性能核：MIUI 负载上来后会把 App 的线程池线程挤到 2~3 个大核上
+                // （4,7 或 4-5,7），4 个计算线程抢 2~3 个核时互相空等，解码从 18~24 掉到 6~11 字/秒。
+                translator = LocalLlm(
+                    file, 1536, s.llmThreads, "Hy-MT2", gpu, threadsBatch = s.llmThreads,
+                    cpuMask = if (gpu) 0L else com.localinterpreter.tablet.util.CpuTopology.performanceMask(),
+                )
                 translatorPath = path
                 translatorThreads = s.llmThreads
                 translatorUseGpu = gpu

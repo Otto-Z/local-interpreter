@@ -27,6 +27,7 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         user: String,
         maxTokens: Int,
         temperature: Float,
+        assistantPrefix: String? = null,
         callback: TokenCallback?,
     ): String = rwLock.read {
         val h = handle
@@ -35,7 +36,7 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         val tid = android.os.Process.myTid()
         activeTid = tid
         try {
-            return generate(h, system, user, maxTokens, temperature, callback)
+            return generate(h, system, user, maxTokens, temperature, callback, assistantPrefix)
         } finally {
             if (activeTid == tid) activeTid = 0
         }
@@ -197,6 +198,7 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             maxTokens: Int,
             temperature: Float,
             callback: TokenCallback?,
+            assistantPrefix: String?,
         ): String
 
         @JvmStatic

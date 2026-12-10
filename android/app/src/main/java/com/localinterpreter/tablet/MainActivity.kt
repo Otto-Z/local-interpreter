@@ -115,6 +115,14 @@ class MainActivity : ComponentActivity() {
 
     /** 仅可调试安装包：adb 传入 li_bench 参数时在应用进程内跑翻译测速（见 DevBench）。 */
     private fun maybeStartDevBench(intent: Intent?) {
+        // 仅可调试安装包：--ez li_fluid true/false 打开/关闭流体模式原型（下一场同传生效，App 重启后回到关闭）。
+        if (intent?.hasExtra("li_fluid") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid", false)
+            (application as App).live.fluidDebug.value = on
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流体模式=$on")
+        }
         intent?.getStringExtra("li_sim")?.let { name ->
             // 仅可调试安装包：用 WAV 模拟麦克风跑一场同传（见 DevBench.startSimulatedLive）。
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

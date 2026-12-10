@@ -513,7 +513,7 @@ static std::string format_prompt(LlamaContext *h, const std::string &system,
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         JNIEnv *env, jclass, jlong handle, jstring jsystem, jstring juser,
-        jint maxTokens, jfloat temperature, jobject callback) {
+        jint maxTokens, jfloat temperature, jobject callback, jstring jassistantPrefix) {
     auto *h = reinterpret_cast<LlamaContext *>(handle);
     if (!h) return env->NewStringUTF("");
     std::lock_guard<std::mutex> lock(h->mutex);
@@ -537,6 +537,10 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
     std::fill(std::begin(h->last_stats), std::end(h->last_stats), 0);
     std::string system = jstring_to_string(env, jsystem);
     std::string user = jstring_to_string(env, juser);
+    // Forced start of the reply (incremental translation: the already-stable part of the
+    // translation). It goes after the generation prompt, so the KV cache reuses template + source
+    // and only the new tail is decoded. The returned text does not include it.
+    const std::string assistant_prefix = jassistantPrefix ? jstring_to_string(env, jassistantPrefix) : std::string();
     if (user.empty()) {
         return env->NewStringUTF("");
     }
@@ -549,7 +553,7 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
     if (max_prompt < 128) max_prompt = h->n_ctx / 2;
 
     auto tokenize_prompt = [&](const std::string &u) {
-        std::string p = format_prompt(h, system, u);
+        std::string p = format_prompt(h, system, u) + assistant_prefix;
         return common_tokenize(h->ctx, p, false, true);
     };
 

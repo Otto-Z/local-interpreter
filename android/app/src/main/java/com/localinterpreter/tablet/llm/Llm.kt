@@ -550,6 +550,7 @@ class LocalLlm(
         user: String,
         maxTokens: Int,
         temperature: Float,
+        assistantPrefix: String? = null,
         onToken: ((String) -> Unit)? = null,
         background: Boolean = false,
     ): String {
@@ -566,7 +567,7 @@ class LocalLlm(
                     // 与 withForegroundPriority 互斥：已有用户请求在等这个模型时，本次不再让路。
                     synchronized(priorityLock) { n.setBackground(background && foregroundWaiters == 0) }
                     try {
-                        n.generate(system, user, maxTokens, temperature) { piece ->
+                        n.generate(system, user, maxTokens, temperature, assistantPrefix) { piece ->
                             if (job?.isCancelled == true) n.cancel()
                             onToken?.invoke(piece)
                         }.also {
@@ -1467,6 +1468,8 @@ class LlmService(private val app: App) {
         allowEmpty: Boolean = false,
         config: SettingsData? = null,
         context: String = "",
+        /** 只用于内置模型：强制译文以它开头（流体模式的增量翻译），返回值不含它。 */
+        assistantPrefix: String? = null,
         onToken: ((String) -> Unit)? = null,
     ): String {
         if (text.isBlank()) return ""
@@ -1542,7 +1545,11 @@ class LlmService(private val app: App) {
                         activeLocal.set(llm)
                         translatorLock.withLock {
                             _translatorStatus.value = if (llm.loaded) "内置模型就绪" else "加载中…"
-                            val out = llm.generate(system, userPrompt, maxTokens, temperature, stream)
+                            val out = llm.generate(
+                                system, userPrompt, maxTokens, temperature,
+                                assistantPrefix = assistantPrefix?.takeIf { it.isNotEmpty() },
+                                onToken = stream,
+                            )
                             if (llm.loaded) _translatorStatus.value = "内置模型就绪"
                             out
                         }
@@ -1662,7 +1669,7 @@ class LlmService(private val app: App) {
                                     throw RuntimeException("助教模型加载失败（文件损坏或内存不足）")
                                 }
                                 _assistantStatus.value = "${llm.label} 就绪"
-                                llm.generate(system, prompt, maxTokens, temperature, stream, background)
+                                llm.generate(system, prompt, maxTokens, temperature, onToken = stream, background = background)
                             }
                         }
                         // 用户主动发起的请求：让排在前面、正在让路的后台生成全速跑完，别挡着用户。

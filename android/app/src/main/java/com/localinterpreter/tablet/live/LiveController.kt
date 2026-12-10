@@ -87,6 +87,10 @@ data class LiveState(
     val partialSrc: String = "",
     val partialTgt: String = "",
     val partialDraft: Boolean = false,
+    /** 流体模式（仅调试包）：[partialTgt] 开头这么多字已经锁定不会再变，后面的尾巴可能还会改（界面显示成浅色）。 */
+    val partialStable: Int = 0,
+    /** 本场开着流体模式（仅调试包）。 */
+    val fluid: Boolean = false,
     val summary: String = "",
     val questions: List<LiveQuestion> = emptyList(),
     val status: String = "",
@@ -261,6 +265,61 @@ class LiveController(private val app: App) {
     private val debugBuild: Boolean by lazy {
         app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
     }
+    /**
+     * 仅调试包：流体模式原型开关（x-asr 流式原文 + Hy-MT2 增量译文，句末仍用 SenseVoice + 整句重译替换）。
+     * 不持久化，App 重启后回到关闭；正式包里永远不生效。下一场同传开始时读取。
+     */
+    val fluidDebug = MutableStateFlow(false)
+    /** 本场流体模式的流式识别；null = 没开。 */
+    @Volatile private var fluid: FluidSession? = null
+    /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
+    private var fluidRecognizer: com.k2fsa.sherpa.onnx.OnlineRecognizer? = null
+    private val fluidModelLock = Any()
+
+    private fun fluidModel(): com.k2fsa.sherpa.onnx.OnlineRecognizer? = synchronized(fluidModelLock) {
+        fluidRecognizer ?: FluidAsr.loadRecognizer(FluidAsr.modelDir(app.getExternalFilesDir(null)), FLUID_ASR_THREADS)
+            .also { fluidRecognizer = it }
+    }
+
+    init {
+        if (debugBuild) {
+            scope.launch(Dispatchers.IO) {
+                fluidDebug.collect { on ->
+                    if (on) {
+                        fluidModel()
+                    } else synchronized(fluidModelLock) {
+                        if (fluid == null) {
+                            fluidRecognizer?.release()
+                            fluidRecognizer = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 一场同传里流体模式的状态。[latest]/[signal] 跨线程，其余只在流式识别线程里读写。 */
+    private inner class FluidSession(val sessionId: Long) {
+        lateinit var asr: FluidAsr
+        val signal = Channel<Unit>(Channel.CONFLATED)
+        @Volatile var latest: FluidJob? = null
+        var loop: kotlinx.coroutines.Job? = null
+        var shownEpoch = -1
+        var triggeredWords = 0
+        var loggedWords = 0
+        var seq = 0
+        /** 最近一次切句的位置（绝对样本号）：切点只往后挪。 */
+        var rebasedAt = 0L
+    }
+    private class FluidJob(
+        val epoch: Int,
+        val seq: Int,
+        val text: String,
+        val words: Int,
+        /** 这段原文里最后一个词在音频里的位置（绝对样本号），用来算「说出→译文上屏」。 */
+        val lastWordAt: Long,
+        val createdAt: Long,
+    )
     /** 预览识别的成功/跳过次数（每 10 秒状态行打印后清零）和各原因上次计数/写日志的时刻。 */
     private val previewStats = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val previewSkipLoggedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -758,6 +817,8 @@ class LiveController(private val app: App) {
         // 上一次长句切分的切点：紧接着它的下一段送识别时，前面带上 0.6 秒上文，切口处的词才认得出来。
         var splitCutAt = -1L
         bufferEpoch++
+        // 仅调试包：流体模式。流式识别和增量翻译都挂在这场上，场次结束时在 finally 里释放。
+        val fluidSession = if (debugBuild && fluidDebug.value && !fileMode) startFluid(sessionId) else null
 
         fun fed(): Long = windowCount * window
 
@@ -808,6 +869,11 @@ class LiveController(private val app: App) {
                 context = ring.copy(splitCutAt - SPLIT_CONTEXT_SAMPLES, splitCutAt)
             }
             splitCutAt = -1L
+            // 流体模式：切走的这段之后重新开始流式识别，屏幕上的流式原文只剩还没切走的话。
+            if (fluidSession != null && endSample > fluidSession.rebasedAt) {
+                fluidSession.rebasedAt = endSample
+                fluidSession.asr.rebase(endSample, ring.copy(endSample, fed()))
+            }
             val provisionalId = if (fallback.isNotBlank()) {
                 val pid = nextTempId.decrementAndGet()
                 _state.update { st ->
@@ -824,6 +890,7 @@ class LiveController(private val app: App) {
                             partialSrc = if (samePartial) "" else st.partialSrc,
                             partialTgt = if (samePartial) "" else st.partialTgt,
                             partialDraft = if (samePartial) false else st.partialDraft,
+                            partialStable = if (samePartial) 0 else st.partialStable,
                         )
                     }
                 }
@@ -1146,6 +1213,7 @@ class LiveController(private val app: App) {
                         filled = 0
                         windowCount++
                         fedSamples = windowCount * window
+                        fluidSession?.asr?.accept(chunk.copyOf(), fed())
                         val level = rms(chunk)
                         levels[((windowCount - 1) % LEVEL_HISTORY).toInt()] = level
                         val isSpeechNow = segmenter.isSpeech()
@@ -1190,9 +1258,14 @@ class LiveController(private val app: App) {
                             if (nonSpeechRun >= 65 && (speechWindowsInBuf < MIN_SPEECH_WINDOWS || lastPartialText.isBlank())) {
                                 clearCurrent()
                                 lastPartialText = ""
+                                // 流体模式：杂音丢掉了，流式识别也从这里重新开始，不然它认出的杂音字还会再冒出来。
+                                if (fluidSession != null && fed() > fluidSession.rebasedAt) {
+                                    fluidSession.rebasedAt = fed()
+                                    fluidSession.asr.rebase(fed(), FloatArray(0))
+                                }
                                 _state.update {
                                     if (it.sessionId == sessionId && it.partialSrc.isNotBlank()) {
-                                        it.copy(partialSrc = "", partialTgt = "", partialDraft = false)
+                                        it.copy(partialSrc = "", partialTgt = "", partialDraft = false, partialStable = 0)
                                     } else it
                                 }
                             }
@@ -1200,6 +1273,11 @@ class LiveController(private val app: App) {
                             // 无人说话：只保留 0.5 秒滚动前导缓冲，不积累长段环境杂音。
                             current.append(chunk, window)
                             current.trimToTail(preRollSamples)
+                            // 流体模式：长时间没人说话时把流式识别清空重来，流别无限变长。
+                            if (fluidSession != null && lastPartialText.isBlank() && fed() - fluidSession.rebasedAt > 16000L * 30) {
+                                fluidSession.rebasedAt = fed()
+                                fluidSession.asr.rebase(fed(), FloatArray(0))
+                            }
                         }
 
                         val emitted = drainSegments()
@@ -1308,6 +1386,12 @@ class LiveController(private val app: App) {
             if (emitted == 0) commitCurrent("结束兜底")
         } finally {
             runCatching { segmenter.release() }
+            fluidSession?.let { fs ->
+                fs.loop?.cancel()
+                fs.signal.close()
+                runCatching { fs.asr.release() }
+                if (fluid === fs) fluid = null
+            }
         }
     }
 
@@ -1353,6 +1437,8 @@ class LiveController(private val app: App) {
      * [samplesFor] 按最大样本数取音频，[utteranceSamples] 是本句到现在的长度。
      */
     private fun maybePartial(samplesFor: (Int) -> FloatArray, utteranceSamples: Int, noiseFloor: Float): Boolean {
+        // 流体模式下边听边出的原文由流式识别给，不再跑 SenseVoice 整句预览。
+        if (fluid != null) return false
         val settings = app.settings.value
         val now = SystemClock.elapsedRealtime()
         if (utteranceSamples < 16000 * 0.65) return false
@@ -3116,6 +3202,164 @@ class LiveController(private val app: App) {
     private fun guessLanguage(text: String): String =
         com.localinterpreter.tablet.llm.Langs.guessLanguage(text)
 
+    // ───────────────────────── 流体模式（仅调试包原型） ─────────────────────────
+
+    /** 加载流式识别模型、起增量翻译协程。模型不在就记一行日志、本场照常走原来的流程。 */
+    private fun startFluid(sessionId: Long): FluidSession? {
+        val fs = FluidSession(sessionId)
+        val model = fluidModel() ?: run {
+            val dir = FluidAsr.modelDir(app.getExternalFilesDir(null))
+            _state.update { if (it.sessionId == sessionId) it.copy(error = "流体模式：流式识别模型没放好（$dir），本场按原流程") else it }
+            return null
+        }
+        val asr = FluidAsr(model) { p -> onFluidPartial(fs, p) }
+        fs.asr = asr
+        fs.loop = scope.launch(Dispatchers.Default) { fluidTranslateLoop(fs) }
+        fluid = fs
+        _state.update { if (it.sessionId == sessionId) it.copy(fluid = true) else it }
+        AppLog.d("Fluid", "流体模式开启 session=$sessionId 每${FLUID_STEP_WORDS}词增量翻译")
+        return fs
+    }
+
+    /** 流式识别线程里调用：更新屏幕上的流式原文，每多出约 3 个词交一次增量翻译（只留最新一个，不排队）。 */
+    private fun onFluidPartial(fs: FluidSession, p: FluidAsr.Partial) {
+        if (p.epoch != fs.asr.currentEpoch()) return
+        val st = _state.value
+        if (st.sessionId != fs.sessionId || !st.running || st.paused) return
+        val newEpoch = p.epoch != fs.shownEpoch
+        if (newEpoch) {
+            fs.shownEpoch = p.epoch
+            fs.triggeredWords = 0
+            fs.loggedWords = 0
+        }
+        lastPartialText = p.text
+        _state.update {
+            if (it.sessionId != fs.sessionId) it
+            else if (newEpoch || p.text.isEmpty()) {
+                it.copy(partialSrc = p.text, partialTgt = "", partialDraft = false, partialStable = 0)
+            } else it.copy(partialSrc = p.text)
+        }
+        if (p.text.isEmpty()) return
+        val nowAt = capturedSamples.get() - notFedSamples.get()
+        if (p.words > fs.loggedWords) {
+            fs.loggedWords = p.words
+            AppLog.d(
+                "Fluid",
+                "流式原文 e=${p.epoch} 词=${p.words} 说出→原文上屏=${(nowAt - p.lastWordAt) / 16}ms " +
+                    "音频尾→上屏=${(nowAt - p.audioEnd) / 16}ms 解码=${p.decodeMs}ms 尾=${p.text.takeLast(16)}",
+            )
+        }
+        val clauseEnd = p.text.last() in "，。！？,.!?；;"
+        if (p.words >= FLUID_MIN_WORDS &&
+            (p.words >= fs.triggeredWords + FLUID_STEP_WORDS || (clauseEnd && p.words > fs.triggeredWords))
+        ) {
+            fs.triggeredWords = p.words
+            fs.latest = FluidJob(p.epoch, ++fs.seq, p.text, p.words, p.lastWordAt, SystemClock.elapsedRealtime())
+            fs.signal.trySend(Unit)
+        }
+    }
+
+    /**
+     * 增量翻译：只翻最新一版原文（中间版本直接跳过），把上两次译文一致的开头当作译文开头喂给模型，只算后面的尾巴。
+     * 句末的整句重译走原来的正式翻译队列，它优先：最终识别或正式翻译在跑/在排队时这里先等。
+     */
+    private suspend fun fluidTranslateLoop(fs: FluidSession) {
+        val prefix = StablePrefix()
+        var prefixEpoch = -1
+        var doneSeq = 0
+        for (signal in fs.signal) {
+            while (finalPending.get() > 0 || translateQueue.inFlightKind() != null || translateQueue.pending() > 0) {
+                delay(25)
+            }
+            val job = fs.latest ?: continue
+            if (job.seq == doneSeq) continue
+            if (job.epoch != fs.asr.currentEpoch()) continue
+            val st0 = _state.value
+            if (st0.sessionId != fs.sessionId || !st0.running) continue
+            if (app.settings.value.llmMode == SettingsData.MODE_API) continue
+            if (job.epoch != prefixEpoch) {
+                prefix.reset()
+                prefixEpoch = job.epoch
+            }
+            val skipped = if (doneSeq > 0 && job.epoch == prefixEpoch) job.seq - doneSeq - 1 else 0
+            doneSeq = job.seq
+            val stable = prefix.stable
+            val lang = if (sourceLangPref != "auto") sourceLangPref else guessLanguage(job.text)
+            val started = SystemClock.elapsedRealtime()
+            var firstAt = 0L
+            var lastPush = 0L
+            val sb = StringBuilder()
+            val stale = { job.epoch != fs.asr.currentEpoch() }
+            draftInFlight.incrementAndGet()
+            val tail = try {
+                app.llm.translate(
+                    text = job.text,
+                    srcLang = lang,
+                    target = targetLangPref,
+                    glossary = glossaryText,
+                    maxTokens = FLUID_MAX_TOKENS,
+                    temperature = 0.0f,
+                    allowEmpty = true,
+                    assistantPrefix = stable,
+                ) { piece ->
+                    if (stale()) {
+                        if (!finalTranslating) app.llm.cancelTranslation()
+                        return@translate
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (firstAt == 0L) firstAt = now
+                    sb.append(piece)
+                    if (now - lastPush >= 50L) {
+                        lastPush = now
+                        val shown = fluidJoin(stable, sb.toString())
+                        _state.update {
+                            if (it.sessionId == fs.sessionId && it.running && !stale()) {
+                                it.copy(partialTgt = shown, partialStable = stable.length, partialDraft = true)
+                            } else it
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AppLog.e("Fluid", "增量翻译失败", t)
+                ""
+            } finally {
+                draftInFlight.decrementAndGet()
+            }
+            if (stale()) {
+                AppLog.d("Fluid", "增量译文作废（已切句） e=${job.epoch} 用时=${SystemClock.elapsedRealtime() - started}ms")
+                continue
+            }
+            if (tail.isBlank() && stable.isEmpty()) continue
+            val display = fluidJoin(stable, tail.trim())
+            val newStable = prefix.update(display)
+            _state.update {
+                if (it.sessionId == fs.sessionId && it.running && !stale()) {
+                    it.copy(partialTgt = display, partialStable = newStable.length, partialDraft = true)
+                } else it
+            }
+            val done = SystemClock.elapsedRealtime()
+            val nowAt = capturedSamples.get() - notFedSamples.get()
+            AppLog.d(
+                "Fluid",
+                "增量译文 e=${job.epoch} #${job.seq} 词=${job.words} 跳过=$skipped 说出→译文上屏=${(nowAt - job.lastWordAt) / 16}ms " +
+                    "等待=${started - job.createdAt}ms 翻译=${done - started}ms 首字=${if (firstAt > 0) firstAt - started else -1}ms " +
+                    "锁定=${stable.length}→${newStable.length}字 尾=${display.length - stable.length}字 " +
+                    "译=${display.takeLast(20)}",
+            )
+        }
+    }
+
+    /** 锁定的开头 + 新算出来的尾巴；两边都是拉丁字母/数字时中间补一个空格（锁定部分末尾的空格被去掉了）。 */
+    private fun fluidJoin(stable: String, tail: String): String {
+        if (stable.isEmpty() || tail.isEmpty()) return stable + tail
+        val a = stable.last()
+        val b = tail.first()
+        val latin = { c: Char -> c.code < 0x2E80 && c.isLetterOrDigit() }
+        return if (latin(a) && latin(b)) "$stable $tail" else stable + tail
+    }
+
     /**
      * 过滤 SenseVoice 在无人说话或轻微环境杂音（空调、翻页、敲击、远场底噪）下产生的乱码与固定幻觉。
      * 结合 SenseVoice 事件标签、音频能量、时长及重复/单字特征综合判定，尽量做到“杂音不乱出字，正常说话不漏字”。
@@ -3244,6 +3488,12 @@ class LiveController(private val app: App) {
         /** 数人声窗口时最多要求电平高出底噪这么多倍（背景声大时不至于把正常说话挡在门外）。 */
         private const val SPEECH_GATE_MAX_SNR = 1.5f
         private const val DRAFT_MAX_TOKENS = 32
+        /** 流体模式：每多出这么多个词（中文约 2 字一词）交一次增量翻译；至少这么多词才开始翻。 */
+        private const val FLUID_STEP_WORDS = 3
+        private const val FLUID_MIN_WORDS = 2
+        /** 增量翻译只算尾巴，给够一整句的余量即可。 */
+        private const val FLUID_MAX_TOKENS = 96
+        private const val FLUID_ASR_THREADS = 1
         /** 实时句「说完→译文首字」超过这么久就算翻译落后，暂停预览和草稿。 */
         private const val LAG_FIRST_TOKEN_MS = 3_000L
         /** 跳过的句子在补上之前显示的轻提示；合并翻译时前面几句的提示（译文在下一句）。 */

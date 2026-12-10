@@ -496,10 +496,13 @@ version = "0.1.0"
 name = "core-ffi"
 version = "0.1.0"
 dependencies = [
+ "core-asr",
  "core-dsp",
  "core-inference",
+ "core-llama",
  "core-model",
  "core-pipeline",
+ "core-realtime",
  "core-storage",
  "core-sync",
  "serde_json",

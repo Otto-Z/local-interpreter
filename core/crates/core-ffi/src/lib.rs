@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 uniffi::setup_scaffolding!();
 
+#[cfg(feature = "local-engine")]
+pub mod engine;
+
 #[derive(Debug, Error, uniffi::Error)]
 pub enum CoreError {
     #[error("storage error: {msg}")]

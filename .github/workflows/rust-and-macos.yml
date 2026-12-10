@@ -57,7 +57,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          # The on-device engine bridge for the apps is behind a feature; lint it too.
+          cargo clippy -p core-ffi --features local-engine --all-targets -- -D warnings
       - name: Build tiny random-weight GGUF for the llama engine tests
         run: |
           python3 -m pip install --quiet "numpy<3"
@@ -130,6 +133,21 @@ jobs:
           cargo run -p core-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/liblocal_interpreter_core.so \
             --language kotlin --out-dir target/ci-uniffi/kotlin
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: Run a fluid session through the Kotlin bindings (JVM + JNA, local-engine feature)
+        run: |
+          cargo build -p core-ffi --features local-engine
+          rm -rf target/ci-uniffi/kotlin-engine
+          cargo run -p core-ffi --features local-engine --bin uniffi-bindgen -- generate \
+            --library target/debug/liblocal_interpreter_core.so \
+            --language kotlin --out-dir target/ci-uniffi/kotlin-engine
+          cd core/crates/core-ffi/tests/kotlin
+          UNIFFI_KOTLIN_DIR="$GITHUB_WORKSPACE/target/ci-uniffi/kotlin-engine" \
+          CORE_LIB_DIR="$GITHUB_WORKSPACE/target/debug" \
+          APP_ASSETS="$GITHUB_WORKSPACE/android/app/src/main/assets" \
+          CI_REQUIRE_MODELS=1 gradle test --no-daemon
 
   li-bench-android:
     name: li-bench for Android arm64 (Rust llama engine)

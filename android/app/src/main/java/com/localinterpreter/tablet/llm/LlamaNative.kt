@@ -31,7 +31,14 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
     ): String = rwLock.read {
         val h = handle
         if (closed || h == 0L) return ""
-        return generate(h, system, user, maxTokens, temperature, callback)
+        // 记下正在生成的线程，状态日志用它查翻译实际跑在哪个核上。
+        val tid = android.os.Process.myTid()
+        activeTid = tid
+        try {
+            return generate(h, system, user, maxTokens, temperature, callback)
+        } finally {
+            if (activeTid == tid) activeTid = 0
+        }
     }
 
     /**
@@ -149,6 +156,11 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
          * 最终识别排队/进行期间调用：让后台生成暂停 [holdMs] 毫秒（0 = 立即解除）。
          * 到期自动失效，所以即使漏掉一次解除，助教也不会被永久卡住。
          */
+        /** 正在调用 [generate] 的线程 id（0 = 没有在生成）。只用于日志。 */
+        @Volatile
+        var activeTid: Int = 0
+            private set
+
         fun holdForeground(holdMs: Long) {
             runCatching { nativeHoldForeground(holdMs) }
         }

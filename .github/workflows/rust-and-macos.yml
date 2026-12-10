@@ -133,6 +133,11 @@ jobs:
           cargo run -p core-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/liblocal_interpreter_core.so \
             --language kotlin --out-dir target/ci-uniffi/kotlin
+      # The runner's default JDK (25 on ubuntu-26.04) is newer than Gradle 8.14 supports.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.14.3"

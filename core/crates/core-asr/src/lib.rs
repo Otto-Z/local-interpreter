@@ -1,5 +1,6 @@
-//! Speech side of the Rust core: SenseVoice recognition, Silero voice activity detection and CAM++
-//! speaker embeddings, all through the sherpa-onnx C API.
+//! Speech side of the Rust core: SenseVoice recognition, streaming (zipformer transducer)
+//! recognition, Silero voice activity detection and CAM++ speaker embeddings, all through the
+//! sherpa-onnx C API.
 //!
 //! The library is opened at runtime (`dlopen`) instead of being linked, so:
 //! * the same Rust code uses the `libsherpa-onnx-c-api.so` that the Android app already ships
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 mod sense_voice;
 mod speaker;
+mod streaming;
 mod vad;
 mod wav;
 
@@ -31,6 +33,7 @@ pub mod sys;
 
 pub use sense_voice::{AsrResult, SenseVoice, SenseVoiceConfig};
 pub use speaker::{cosine_similarity, SpeakerEmbedder, SpeakerEmbedderConfig};
+pub use streaming::{AsrStream, StreamingAsr, StreamingAsrConfig, StreamingResult};
 pub use vad::{SpeechSegment, Vad, VadConfig};
 pub use wav::read_wav;
 

@@ -86,8 +86,25 @@ jobs:
           echo "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  $RUNNER_TEMP/sv-dl/sv.tar.bz2" | sha256sum -c -
           tar xjf "$RUNNER_TEMP/sv-dl/sv.tar.bz2" -C "$RUNNER_TEMP/sensevoice" --strip-components=1
           rm -rf "$RUNNER_TEMP/sv-dl"
-      - name: Point the speech tests at the model
-        run: echo "SENSEVOICE_DIR=$RUNNER_TEMP/sensevoice" >> "$GITHUB_ENV"
+      - name: Cache streaming recognition model
+        id: xasr-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xasr
+          key: xasr-480ms-int8-2026-06-05-fa5f63d6
+      - name: Fetch streaming recognition model (x-asr zh-en 480 ms, int8, 2026-06-05)
+        if: steps.xasr-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/xasr-dl" "$RUNNER_TEMP/xasr"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xasr-dl/xasr.tar.bz2" \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2
+          echo "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74  $RUNNER_TEMP/xasr-dl/xasr.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/xasr-dl/xasr.tar.bz2" -C "$RUNNER_TEMP/xasr" --strip-components=1
+          rm -rf "$RUNNER_TEMP/xasr-dl"
+      - name: Point the speech tests at the models
+        run: |
+          echo "SENSEVOICE_DIR=$RUNNER_TEMP/sensevoice" >> "$GITHUB_ENV"
+          echo "STREAMING_ASR_DIR=$RUNNER_TEMP/xasr" >> "$GITHUB_ENV"
       - name: Run Workspace Unit & Multi-Device E2E Sync Tests
         run: cargo test --workspace
       - name: Smoke-test li-bench (translation on the tiny model, recognition on SenseVoice)

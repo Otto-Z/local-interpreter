@@ -101,6 +101,28 @@ impl Default for GenerateParams {
     }
 }
 
+/// Default number of guessed tokens checked in one batch (see [`GenerateOptions::draft`]).
+pub const DEFAULT_MAX_DRAFT: usize = 8;
+
+/// Extra inputs for [`LlamaModel::generate_with`]; the default changes nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GenerateOptions<'a> {
+    /// Text the assistant reply is forced to start with, e.g. the already-stable part of an
+    /// incremental translation. It is fed as part of the prompt (so it stays in the KV cache for
+    /// the next call) and is not repeated in the returned text.
+    pub assistant_prefix: &'a str,
+    /// A guess of what follows, e.g. the previous draft translation of the same sentence.
+    /// Guessed tokens are checked in one batch per step and kept while they match what the model
+    /// picks itself (speculative decoding without a draft model). Only used with greedy sampling,
+    /// where it leaves the chosen tokens unchanged and only saves decode steps.
+    pub draft: &'a str,
+    /// The guess as token ids (e.g. [`Generation::tokens`] of an earlier call). Used instead of
+    /// `draft` when not empty; avoids re-tokenising text the model produced token by token.
+    pub draft_tokens: &'a [i32],
+    /// Most guessed tokens checked per batch; `0` = [`DEFAULT_MAX_DRAFT`].
+    pub max_draft: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerateStats {
     pub prompt_tokens: usize,
@@ -116,6 +138,13 @@ pub struct GenerateStats {
     pub total: Duration,
     /// Time spent paused behind foreground work (background generations only).
     pub yielded: Duration,
+    /// Tokens of [`GenerateOptions::assistant_prefix`] (included in `prompt_tokens`).
+    pub prefix_tokens: usize,
+    /// Guessed tokens that were checked against the model, and how many of them it kept.
+    pub draft_checked: usize,
+    pub draft_accepted: usize,
+    /// Decode calls after prefill (fewer than `generated_tokens` when guesses were kept).
+    pub decode_steps: usize,
 }
 
 impl GenerateStats {
@@ -142,6 +171,8 @@ impl GenerateStats {
 #[derive(Debug, Clone)]
 pub struct Generation {
     pub text: String,
+    /// The generated token ids (without the assistant prefix), usable as a later `draft_tokens`.
+    pub tokens: Vec<i32>,
     pub stats: GenerateStats,
     /// True when [`LlamaModel::cancel`] stopped the call; `text` holds what was produced so far.
     pub cancelled: bool,
@@ -412,6 +443,17 @@ impl LlamaModel {
         params: &GenerateParams,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<Generation> {
+        self.generate_with(prompt, params, &GenerateOptions::default(), on_piece)
+    }
+
+    /// [`generate`](Self::generate) with a forced reply prefix and/or a guess of the output.
+    pub fn generate_with(
+        &self,
+        prompt: &ChatPrompt<'_>,
+        params: &GenerateParams,
+        opts: &GenerateOptions<'_>,
+        on_piece: &mut dyn FnMut(&str),
+    ) -> Result<Generation> {
         let started = Instant::now();
         let mut inner = self.lock();
         self.cancel.store(false, Ordering::Relaxed);
@@ -430,7 +472,8 @@ impl LlamaModel {
         if user.trim().is_empty() {
             return Err(LlamaError::EmptyPrompt);
         }
-        let mut tokens = inner.tokenize_chat(prompt.system, &user)?;
+        let prefix = opts.assistant_prefix;
+        let mut tokens = inner.tokenize_chat(prompt.system, &user, prefix)?;
         let mut guard = 0;
         while tokens.len() as i32 > max_prompt && user.len() > 64 && guard < 16 {
             let over = tokens.len() - max_prompt as usize;
@@ -443,7 +486,7 @@ impl LlamaModel {
             }
             tracing::warn!(target: "llama", "prompt too long ({} tokens), dropping {cut} leading bytes of user text", tokens.len());
             user.drain(..cut);
-            tokens = inner.tokenize_chat(prompt.system, &user)?;
+            tokens = inner.tokenize_chat(prompt.system, &user, prefix)?;
             guard += 1;
         }
         if tokens.is_empty() {
@@ -456,6 +499,27 @@ impl LlamaModel {
             });
         }
         stats.prompt_tokens = tokens.len();
+        if !prefix.is_empty() {
+            stats.prefix_tokens = tokens
+                .len()
+                .saturating_sub(inner.tokenize_chat(prompt.system, &user, "")?.len());
+        }
+        // Guesses only make sense for greedy decoding, where checking them cannot change the result.
+        let draft: Vec<sys::llama_token> = if params.temperature > 0.05 {
+            Vec::new()
+        } else if !opts.draft_tokens.is_empty() {
+            opts.draft_tokens.to_vec()
+        } else if !opts.draft.is_empty() {
+            inner.draft_tokens(prompt.system, &user, prefix, &tokens, opts.draft)?
+        } else {
+            Vec::new()
+        };
+        let max_draft = if opts.max_draft == 0 {
+            DEFAULT_MAX_DRAFT
+        } else {
+            opts.max_draft
+        }
+        .min(inner.n_batch.max(2) as usize - 1);
 
         // Reuse the KV cache for the matching prefix (template header, glossary, instruction),
         // leaving at least one token to evaluate so fresh logits exist.
@@ -519,6 +583,7 @@ impl LlamaModel {
             if cancelled {
                 return Ok(Generation {
                     text: String::new(),
+                    tokens: Vec::new(),
                     stats,
                     cancelled: true,
                 });
@@ -528,13 +593,35 @@ impl LlamaModel {
         inner.cached = tokens;
 
         // ---- decode
+        //
+        // Each step feeds the newest token plus, when the draft has a continuation for the output
+        // so far, up to `max_draft` guessed tokens, all in one batch. The model's own pick is then
+        // sampled at every position in order; guesses are kept while they equal that pick, and the
+        // first differing pick is itself correct (it was sampled after the kept guesses), so it
+        // becomes the next token to feed. KV entries of rejected guesses are removed again.
         let sampler = unsafe { build_sampler(inner.vocab, params.temperature) };
         let decode_started = Instant::now();
         let yielded_before_decode = yielded;
         let mut text = String::new();
-        let mut pending: Vec<u8> = Vec::with_capacity(32);
+        let mut pending_bytes: Vec<u8> = Vec::with_capacity(32);
+        let mut piece_buf = vec![0u8; 256];
+        let mut out: Vec<sys::llama_token> = Vec::new();
         let mut n_past = inner.cached.len() as i32;
-        let mut emit = |piece: String, stats: &mut GenerateStats, text: &mut String| {
+        // Batch index whose logits predict the next token (-1 = last output of the batch).
+        let mut logits_idx: i32 = -1;
+        // A token already sampled and emitted but not yet in the KV cache.
+        let mut unfed: Option<sys::llama_token> = None;
+        let mut feed: Vec<sys::llama_token> = Vec::with_capacity(max_draft + 1);
+        let vocab = inner.vocab;
+        let mut emit = |id: sys::llama_token,
+                        stats: &mut GenerateStats,
+                        text: &mut String,
+                        out: &mut Vec<sys::llama_token>| {
+            out.push(id);
+            stats.generated_tokens += 1;
+            let bytes = unsafe { token_piece(vocab, id, &mut piece_buf) };
+            pending_bytes.extend_from_slice(bytes);
+            let piece = drain_utf8(&mut pending_bytes);
             if piece.is_empty() {
                 return;
             }
@@ -544,32 +631,49 @@ impl LlamaModel {
             text.push_str(&piece);
             on_piece(&piece);
         };
-        let mut piece_buf = vec![0u8; 256];
-        while (stats.generated_tokens as i32) < max_tokens {
-            if self.cancel.load(Ordering::Relaxed) {
-                cancelled = true;
+        'decode: loop {
+            let id = match unfed.take() {
+                Some(id) => id,
+                None => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    if stats.generated_tokens as i32 >= max_tokens || n_past >= inner.n_ctx - 1 {
+                        break;
+                    }
+                    let id = unsafe { sys::llama_sampler_sample(sampler.0, inner.ctx, logits_idx) };
+                    unsafe { sys::llama_sampler_accept(sampler.0, id) };
+                    if unsafe { sys::llama_vocab_is_eog(inner.vocab, id) } {
+                        break;
+                    }
+                    emit(id, &mut stats, &mut text, &mut out);
+                    id
+                }
+            };
+            // The token budget is spent: nothing more will be sampled, so `id` needs no decode.
+            if stats.generated_tokens as i32 >= max_tokens {
                 break;
             }
-            if n_past >= inner.n_ctx - 1 {
-                break;
-            }
-            let id = unsafe { sys::llama_sampler_sample(sampler.0, inner.ctx, -1) };
-            unsafe { sys::llama_sampler_accept(sampler.0, id) };
-            if unsafe { sys::llama_vocab_is_eog(inner.vocab, id) } {
-                break;
-            }
-            let bytes = unsafe { token_piece(inner.vocab, id, &mut piece_buf) };
-            pending.extend_from_slice(bytes);
-            let ready = drain_utf8(&mut pending);
-            emit(ready, &mut stats, &mut text);
-
             if !self.yield_to_foreground(&mut yielded) {
                 cancelled = true;
                 break;
             }
+            let room = (max_tokens as usize - stats.generated_tokens)
+                .min((inner.n_ctx - 2 - n_past).max(0) as usize);
+            let guesses = draft_continuation(&draft, &out, max_draft.min(room));
+            feed.clear();
+            feed.push(id);
+            feed.extend_from_slice(guesses);
             let rc = unsafe {
-                fill_batch(&mut inner.single_batch, &[id], n_past as usize, |_| true);
-                sys::llama_decode(inner.ctx, inner.single_batch)
+                let batch = if feed.len() == 1 {
+                    &mut inner.single_batch
+                } else {
+                    &mut inner.prompt_batch
+                };
+                fill_batch(batch, &feed, n_past as usize, |_| true);
+                let batch = *batch;
+                sys::llama_decode(inner.ctx, batch)
             };
             if rc != 0 {
                 cancelled = self.cancel.load(Ordering::Relaxed);
@@ -583,13 +687,61 @@ impl LlamaModel {
                 }
                 break;
             }
+            stats.decode_steps += 1;
             n_past += 1;
-            stats.generated_tokens += 1;
+            logits_idx = 0;
+            if feed.len() == 1 {
+                continue;
+            }
+            stats.draft_checked += feed.len() - 1;
+            let fed_end = n_past + (feed.len() - 1) as i32;
+            let mut stop = false;
+            for (i, &guess) in feed[1..].iter().enumerate() {
+                let pick = unsafe { sys::llama_sampler_sample(sampler.0, inner.ctx, i as i32) };
+                unsafe { sys::llama_sampler_accept(sampler.0, pick) };
+                if unsafe { sys::llama_vocab_is_eog(inner.vocab, pick) } {
+                    stop = true;
+                    break;
+                }
+                emit(pick, &mut stats, &mut text, &mut out);
+                if pick != guess {
+                    unfed = Some(pick);
+                    break;
+                }
+                stats.draft_accepted += 1;
+                n_past += 1;
+                logits_idx = i as i32 + 1;
+                if stats.generated_tokens as i32 >= max_tokens {
+                    stop = true;
+                    break;
+                }
+            }
+            if n_past < fed_end {
+                let ok = unsafe {
+                    sys::llama_memory_seq_rm(sys::llama_get_memory(inner.ctx), 0, n_past, -1)
+                };
+                if !ok {
+                    // Should not happen with a plain KV cache; drop everything rather than
+                    // continue on a cache that still holds rejected guesses.
+                    tracing::warn!(target: "llama", "could not drop rejected guesses; stopping");
+                    inner.clear_memory();
+                    break 'decode;
+                }
+            }
+            if stop {
+                break;
+            }
         }
-        if !pending.is_empty() {
-            let rest = String::from_utf8_lossy(&pending).into_owned();
-            pending.clear();
-            emit(rest, &mut stats, &mut text);
+        if !pending_bytes.is_empty() {
+            let rest = String::from_utf8_lossy(&pending_bytes).into_owned();
+            pending_bytes.clear();
+            if !rest.is_empty() {
+                if stats.first_piece.is_none() {
+                    stats.first_piece = Some(started.elapsed());
+                }
+                text.push_str(&rest);
+                on_piece(&rest);
+            }
         }
         stats.decode = decode_started
             .elapsed()
@@ -598,6 +750,7 @@ impl LlamaModel {
         stats.total = started.elapsed();
         Ok(Generation {
             text,
+            tokens: out,
             stats,
             cancelled,
         })
@@ -642,10 +795,38 @@ impl Inner {
         (template::chatml(msgs), PromptFormat::ChatMl)
     }
 
-    fn tokenize_chat(&self, system: Option<&str>, user: &str) -> Result<Vec<sys::llama_token>> {
+    /// The chat prompt (ending with the assistant header) followed by `prefix`, as tokens.
+    fn tokenize_chat(
+        &self,
+        system: Option<&str>,
+        user: &str,
+        prefix: &str,
+    ) -> Result<Vec<sys::llama_token>> {
         let prompt = ChatPrompt { system, user };
-        let (text, format) = self.format(&messages(&prompt));
+        let (mut text, format) = self.format(&messages(&prompt));
+        text.push_str(prefix);
         self.tokenize(&text, format)
+    }
+
+    /// Tokens of `draft` as a continuation of `prompt_tokens`. Tokenising prompt + draft together
+    /// keeps merges across the seam the way the model would produce them; if that changes the
+    /// prompt's own last tokens, the draft is tokenised on its own instead.
+    fn draft_tokens(
+        &self,
+        system: Option<&str>,
+        user: &str,
+        prefix: &str,
+        prompt_tokens: &[sys::llama_token],
+        draft: &str,
+    ) -> Result<Vec<sys::llama_token>> {
+        let mut joined_prefix = String::with_capacity(prefix.len() + draft.len());
+        joined_prefix.push_str(prefix);
+        joined_prefix.push_str(draft);
+        let joined = self.tokenize_chat(system, user, &joined_prefix)?;
+        if joined.len() > prompt_tokens.len() && joined.starts_with(prompt_tokens) {
+            return Ok(joined[prompt_tokens.len()..].to_vec());
+        }
+        self.tokenize_raw(draft, false)
     }
 
     fn tokenize(&self, text: &str, format: PromptFormat) -> Result<Vec<sys::llama_token>> {
@@ -653,6 +834,13 @@ impl Inner {
         // rely on the vocabulary's add-BOS setting, like llama.cpp's own CLI.
         let starts_with_bos = !self.bos_text.is_empty() && text.starts_with(&self.bos_text);
         let add_special = format != PromptFormat::Jinja && !starts_with_bos;
+        self.tokenize_raw(text, add_special)
+    }
+
+    fn tokenize_raw(&self, text: &str, add_special: bool) -> Result<Vec<sys::llama_token>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
         let len = i32::try_from(text.len()).map_err(|_| LlamaError::Tokenize)?;
         let mut tokens: Vec<sys::llama_token> = vec![0; text.len() + 8];
         let mut n = unsafe {
@@ -845,6 +1033,49 @@ unsafe fn build_sampler(vocab: *const sys::llama_vocab, temperature: f32) -> Sam
     }
 }
 
+/// The guessed continuation of `out` taken from `draft`, at most `max` tokens.
+///
+/// While the output still follows the draft, that is simply the rest of the draft. After the two
+/// part ways, the last tokens of the output are looked up in the draft (longest of 3, 2 tokens,
+/// or 1 token if it occurs only once) and the draft is continued from the occurrence nearest to
+/// the output's own position, which re-aligns after an inserted or dropped word.
+pub(crate) fn draft_continuation<'d, T: PartialEq>(
+    draft: &'d [T],
+    out: &[T],
+    max: usize,
+) -> &'d [T] {
+    if max == 0 || draft.is_empty() {
+        return &[];
+    }
+    let take = |from: usize| -> &'d [T] {
+        let end = (from + max).min(draft.len());
+        &draft[from.min(end)..end]
+    };
+    if out.len() <= draft.len() && draft.starts_with(out) {
+        return take(out.len());
+    }
+    for n in (1..=3usize).rev() {
+        if out.len() < n || draft.len() <= n {
+            continue;
+        }
+        let key = &out[out.len() - n..];
+        let hits: Vec<usize> = (0..=draft.len() - n)
+            .filter(|&i| &draft[i..i + n] == key)
+            .map(|i| i + n)
+            .filter(|&next| next < draft.len())
+            .collect();
+        if hits.is_empty() || (n == 1 && hits.len() > 1) {
+            continue;
+        }
+        let best = hits
+            .into_iter()
+            .min_by_key(|&next| next.abs_diff(out.len()))
+            .unwrap();
+        return take(best);
+    }
+    &[]
+}
+
 /// Takes the longest valid UTF-8 prefix out of `pending`. An incomplete sequence at the very end
 /// is held back for the next token; invalid bytes become U+FFFD instead of stalling the stream.
 pub(crate) fn drain_utf8(pending: &mut Vec<u8>) -> String {
@@ -892,7 +1123,37 @@ fn gpu_devices_locked() -> Vec<sys::ggml_backend_dev_t> {
 
 #[cfg(test)]
 mod tests {
-    use super::drain_utf8;
+    use super::{draft_continuation, drain_utf8};
+
+    #[test]
+    fn draft_follows_matching_output() {
+        let d = [1, 2, 3, 4, 5, 6];
+        assert_eq!(draft_continuation(&d, &[], 3), &[1, 2, 3]);
+        assert_eq!(draft_continuation(&d, &[1, 2], 3), &[3, 4, 5]);
+        assert_eq!(draft_continuation(&d, &[1, 2, 3, 4, 5], 8), &[6]);
+        assert!(draft_continuation(&d, &[1, 2, 3, 4, 5, 6], 8).is_empty());
+        assert!(draft_continuation(&d, &[1], 0).is_empty());
+        assert!(draft_continuation::<i32>(&[], &[1], 4).is_empty());
+    }
+
+    #[test]
+    fn draft_realigns_after_divergence() {
+        let d = [10, 11, 12, 13, 14, 15, 16];
+        // A word was inserted (99), then the output came back to the draft at 12 13.
+        assert_eq!(draft_continuation(&d, &[10, 11, 99, 12, 13], 2), &[14, 15]);
+        // A word was dropped: output jumps from 11 to 13 14.
+        assert_eq!(draft_continuation(&d, &[10, 13, 14], 4), &[15, 16]);
+        // Single-token key only when it is unambiguous.
+        let rep = [1, 7, 2, 7, 3];
+        assert!(draft_continuation(&rep, &[9, 7], 2).is_empty());
+        assert_eq!(draft_continuation(&rep, &[9, 2], 2), &[7, 3]);
+        // Nothing to align on.
+        assert!(draft_continuation(&d, &[42, 43], 4).is_empty());
+        // Of several 2-token matches the one nearest the output's position wins.
+        let twice = [5, 6, 1, 5, 6, 2];
+        assert_eq!(draft_continuation(&twice, &[0, 0, 0, 5, 6], 1), &[2]);
+        assert_eq!(draft_continuation(&twice, &[5, 6], 1), &[1]);
+    }
 
     #[test]
     fn utf8_holds_back_incomplete_tail() {

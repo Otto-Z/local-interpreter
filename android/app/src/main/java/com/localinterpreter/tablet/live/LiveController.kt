@@ -236,6 +236,8 @@ class LiveController(private val app: App) {
     /** 正在跑的自动校对数，最终识别日志里用来看谁在抢 CPU。 */
     private val correctInFlight = AtomicInteger(0)
     @Volatile private var correctSkipLogged = false
+    /** 上一条上屏的原文：下一段带了上文音频时，用它把重复识别出来的词去掉。只在识别协程里读写。 */
+    private var lastFinalSrc = ""
     /** 调试用的模拟麦克风场次：不调助教（课堂要点/自动问答/课后总结），结束后删掉这个课次。 */
     @Volatile private var simulatedSession = false
     private val debugBuild: Boolean by lazy {
@@ -272,6 +274,11 @@ class LiveController(private val app: App) {
         val reason: String = "停顿",
         /** 估算的这段话最后一个样本被采集到的时刻（elapsedRealtime），用来算「说完→原文/译文上屏」。 */
         val audioEndAt: Long = 0L,
+        /**
+         * [samples] 开头有多少样本是上一段（长句切分切下的那段）的结尾，只给识别当上下文用；
+         * 识别结果里属于这部分的词会和上一句的结尾对齐后去掉。
+         */
+        val contextSamples: Int = 0,
     )
     private data class TranslateJob(
         val sessionId: Long,
@@ -362,6 +369,7 @@ class LiveController(private val app: App) {
         droppedFrames.set(0)
         fedSamples = 0L
         correctSkipLogged = false
+        lastFinalSrc = ""
         previewStats.clear()
         previewSkipLoggedAt.clear()
         lastPreviewCostMs = 0L
@@ -715,6 +723,8 @@ class LiveController(private val app: App) {
         var carry: FloatArray? = null
         var carryStart = 0L
         var carrySinceMs = 0L
+        // 上一次长句切分的切点：紧接着它的下一段送识别时，前面带上 0.6 秒上文，切口处的词才认得出来。
+        var splitCutAt = -1L
         bufferEpoch++
 
         fun fed(): Long = windowCount * window
@@ -759,6 +769,13 @@ class LiveController(private val app: App) {
             val t0 = startSample / 16000.0 + timeOffset()
             val t1 = t0 + samples.size / 16000.0
             val endSample = startSample + samples.size
+            // 紧跟在长句切分后面的一段：切口两边的词各只剩半截上下文（实测 both sides 被认成 both. / S better），
+            // 前面接上上一段最后 0.6 秒一起识别，识别完再把重复的词对齐去掉。
+            var context = FloatArray(0)
+            if (splitCutAt > 0L && startSample == splitCutAt && samples.isNotEmpty()) {
+                context = ring.copy(splitCutAt - SPLIT_CONTEXT_SAMPLES, splitCutAt)
+            }
+            splitCutAt = -1L
             val provisionalId = if (fallback.isNotBlank()) {
                 val pid = nextTempId.decrementAndGet()
                 _state.update { st ->
@@ -785,17 +802,19 @@ class LiveController(private val app: App) {
             AppLog.d(
                 "Live",
                 "分句[$reason] start=${"%.2f".format(t0)}s len=${"%.2f".format(samples.size / 16000.0)}s " +
-                    "说完→切句=${samplesSince(endSample) / 16}ms 积压=${backlogMs()}ms fallback=${fallback.length}字$extra",
+                    "说完→切句=${samplesSince(endSample) / 16}ms 积压=${backlogMs()}ms fallback=${fallback.length}字" +
+                    (if (context.isNotEmpty()) " 前接上文=${context.size / 16}ms" else "") + extra,
             )
             return try {
                 finalChannel.trySend(
                     PendingFinal(
-                        sessionId, samples, t0, t1, SystemClock.elapsedRealtime(),
+                        sessionId, if (context.isEmpty()) samples else context + samples, t0, t1, SystemClock.elapsedRealtime(),
                         fallback, sourceLangPref, targetLangPref, glossaryText, sessionCourse,
                         provisionalId,
                         if (latProbe) System.currentTimeMillis() else 0L,
                         reason = reason,
                         audioEndAt = SystemClock.elapsedRealtime() - samplesSince(endSample) / 16,
+                        contextSamples = context.size,
                     )
                 ).getOrThrow()
                 true
@@ -892,10 +911,12 @@ class LiveController(private val app: App) {
 
         /**
          * 连续说话（或一直有背景声）时 sherpa VAD 等不到 400ms 静音就不切句，maxSpeech 对没有停顿的语音也不强切，
-         * 2026-12-09 平板实测出过 28 秒一段，要等整段说完才出原文。这里自己加上限：本句超过 5 秒后，
-         * 一遇到停顿（连续 ≥160ms 明显比正常说话安静）就切在停顿正中；超过 8 秒还没有停顿，
-         * 就在最近 3 秒里最长的安静处（实在没有就在最安静的 160ms 处）强制切。
-         * 词中间的塞音（t/k/d 的闭塞）只有 50–100ms，所以停顿至少要 5 个窗口，否则会把 talking 切成 tal|king。
+         * 2026-12-09 平板实测出过 28 秒一段，要等整段说完才出原文。这里自己加上限：
+         * - 本句超过 5 秒后，遇到 ≥192ms 的停顿就切；超过 6.5 秒后 ≥128ms 的停顿也切；
+         * - 超过 8 秒还没有停顿，就在最近 1 秒里最长（一样长取更安静）的安静段切，所以说完→切句不超过约 1 秒。
+         * 切点不放在安静段正中，而是放在段里 3 个窗口平均电平最低处：安静段常常连着下一个词开头的
+         * 清擦音（s/f/sh 的电平很低），切在正中会把 both sides 切成 both si|des。
+         * 词中间的塞音闭塞（t/k/d，或 exam 里的 k-s）有 50–150ms，所以刚过 5 秒时要求更长的停顿。
          */
         fun maybeSplitLong(isSpeechNow: Boolean): Boolean {
             if (fileMode || !isSpeechNow || uttStart < 0) return false
@@ -910,48 +931,66 @@ class LiveController(private val app: App) {
             val median = recent[recent.size / 2]
             // 「安静」= 低于正常说话音量的 35%，或接近底噪（有背景音乐时停顿也只能降到底噪附近）。
             val quiet = max(median * 0.35f, noiseFloor * 1.3f)
+
+            /** [from, to] 里 3 个窗口平均电平最低的那个窗口的正中，作为切点（样本序号）。 */
+            fun quietestCut(from: Long, to: Long): Long {
+                var best = to
+                var bestAvg = Float.MAX_VALUE
+                for (w in from..to) {
+                    val next = if (w + 1 <= last) levelAt(w + 1) else levelAt(w)
+                    val avg = (levelAt(w - 1) + levelAt(w) + next) / 3f
+                    if (avg < bestAvg) {
+                        bestAvg = avg
+                        best = w
+                    }
+                }
+                return best * window + window / 2
+            }
+
             var run = 0
             while (run < 40 && last - run >= firstWindow && levelAt(last - run) < quiet) run++
+            val needRun = if (len >= SPLIT_RELAX_SAMPLES) PAUSE_RELAXED_WINDOWS else PAUSE_MIN_WINDOWS
             var cut = -1L
             var reason = ""
             var pauseMs = 0L
-            if (run >= PAUSE_MIN_WINDOWS) {
-                // 切在停顿正中：前一句以停顿结尾，后一句以停顿开头，两边都不会切到词。
-                cut = (last - run / 2) * window
+            if (run >= needRun) {
+                cut = quietestCut(last - run + 1, last)
                 pauseMs = run * window / 16L
                 reason = "长句切分"
             } else if (len >= SPLIT_HARD_SAMPLES) {
-                // 最近 3 秒里（前一段至少留 1 秒）找最长的连续安静段，切在它正中。
-                val from = max(last - 93, firstWindow + 31)
-                var bestEnd = -1L
+                // 最近 1 秒里（前一段至少留 1 秒）找最长的连续安静段，一样长取平均更安静的。
+                val from = max(last - HARD_SEARCH_WINDOWS + 1, firstWindow + 31)
+                var bestStart = -1L
                 var bestRun = 0
+                var bestMean = Float.MAX_VALUE
+                var curStart = -1L
                 var cur = 0
+                var curSum = 0f
                 for (w in from..last) {
-                    if (levelAt(w) < quiet) {
+                    val l = levelAt(w)
+                    if (l < quiet) {
+                        if (cur == 0) {
+                            curStart = w
+                            curSum = 0f
+                        }
                         cur++
-                        if (cur > bestRun) {
+                        curSum += l
+                        val mean = curSum / cur
+                        if (cur > bestRun || (cur == bestRun && mean < bestMean)) {
                             bestRun = cur
-                            bestEnd = w
+                            bestStart = curStart
+                            bestMean = mean
                         }
                     } else {
                         cur = 0
                     }
                 }
-                if (bestRun >= 2) {
-                    cut = (bestEnd - bestRun / 2) * window
+                cut = if (bestRun >= 2) {
                     pauseMs = bestRun * window / 16L
+                    quietestCut(bestStart, bestStart + bestRun - 1)
                 } else {
-                    // 一个像样的安静段都没有：切在 5 个窗口（160ms）平均电平最低的地方。
-                    var bestCenter = last - 2
-                    var bestAvg = Float.MAX_VALUE
-                    for (c in (from + 2)..(last - 2)) {
-                        val avg = (levelAt(c - 2) + levelAt(c - 1) + levelAt(c) + levelAt(c + 1) + levelAt(c + 2)) / 5f
-                        if (avg < bestAvg) {
-                            bestAvg = avg
-                            bestCenter = c
-                        }
-                    }
-                    cut = bestCenter * window
+                    // 一个像样的安静段都没有：切在最近 1 秒里最安静的 3 个窗口处。
+                    quietestCut(from + 1, last - 1)
                 }
                 reason = "强制切分"
             }
@@ -974,6 +1013,7 @@ class LiveController(private val app: App) {
                 " 本句已说=${len / 16}ms 停顿=${pauseMs}ms 安静线=${"%.4f".format(quiet)} " +
                     "说话中位=${"%.4f".format(median)} 底噪=${"%.4f".format(noiseFloor)}",
             )
+            splitCutAt = cut
             rebaseCurrent((now - cut).toInt())
             draftGeneration++
             return true
@@ -1499,8 +1539,12 @@ class LiveController(private val app: App) {
             return
         }
         val fileMode = _state.value.source == LiveSource.FILE
-        val segEnergy = rms(job.samples)
-        val segDurSec = job.samples.size / 16000.0
+        // 本段自己的音频（去掉只给识别当上下文的上一段结尾）：能量、时长、保存录音、说话人识别都只看这部分。
+        val ownSamples = if (job.contextSamples > 0) {
+            job.samples.copyOfRange(job.contextSamples.coerceAtMost(job.samples.size), job.samples.size)
+        } else job.samples
+        val segEnergy = rms(ownSamples)
+        val segDurSec = ownSamples.size / 16000.0
         val asrStarted = SystemClock.elapsedRealtime()
         // 开始识别时谁还在占 CPU：识别慢的时候一眼看出是翻译、草稿、预览还是校对在抢。
         val busyAtStart = buildList {
@@ -1529,6 +1573,19 @@ class LiveController(private val app: App) {
             AppLog.e("Live", "最终识别异常 len=${job.samples.size} samples", t)
         }
         val asrMs = SystemClock.elapsedRealtime() - asrStarted
+        var overlapOnly = false
+        if (job.contextSamples > 0 && finalText.isNotBlank()) {
+            val (kept, removed) = TextOverlap.strip(lastFinalSrc, finalText)
+            if (removed > 0) {
+                AppLog.d(
+                    "Live",
+                    "去掉上文重叠 ${removed}词（前接上文=${job.contextSamples / 16}ms）" +
+                        if (debugBuild) " 整段=$finalText 保留=$kept" else "",
+                )
+            }
+            overlapOnly = kept.isBlank()
+            finalText = kept
+        }
         val asrDoneWallMs = if (job.vadEndWallMs > 0L) System.currentTimeMillis() else 0L
         if (asrMs > 1800 && !draftSuppressed) {
             draftSuppressed = true
@@ -1541,6 +1598,7 @@ class LiveController(private val app: App) {
         val filteredNoise = !asrFailed && finalText.isNotBlank() &&
             isHallucination(finalText, segEnergy, segDurSec, event, fileMode = fileMode)
         if (filteredNoise) {
+            lastFinalSrc = ""
             AppLog.d(
                 "Live",
                 "过滤杂音幻觉 text=${finalText.take(24)} event=$event rms=${"%.4f".format(segEnergy)} dur=${"%.2f".format(segDurSec)}s",
@@ -1573,7 +1631,8 @@ class LiveController(private val app: App) {
         )
         if (text.isBlank()) {
             // 仅在音频有明显人声能量（>=0.015）却连续解出空文本时告警，避免安静杂音误报故障。
-            if (segEnergy >= 0.015f || asrFailed) emptyFinals++
+            lastFinalSrc = ""
+            if ((segEnergy >= 0.015f || asrFailed) && !overlapOnly) emptyFinals++
             _state.update { st ->
                 val cleaned = if (job.provisionalId != null) {
                     st.segments.filterNot { it.id == job.provisionalId }
@@ -1592,6 +1651,7 @@ class LiveController(private val app: App) {
             return
         }
         emptyFinals = 0
+        lastFinalSrc = text
         val low = looksLowConfidence(text) || usedFallback
         var saved = true
         val id = try {
@@ -1670,7 +1730,7 @@ class LiveController(private val app: App) {
             val idx = segmentIndex++
             scope.launch(Dispatchers.IO) {
                 val f: File = app.repo.audioFile(job.sessionId, idx)
-                if (runCatching { WavUtil.write(f, job.samples) }.isSuccess) {
+                if (runCatching { WavUtil.write(f, ownSamples) }.isSuccess) {
                     val path = f.absolutePath
                     runCatching { app.db.updateSegmentAudioPath(id, path) }
                     updateSegment(id) { it.copy(audioPath = path) }
@@ -1678,7 +1738,7 @@ class LiveController(private val app: App) {
             }
         }
         if (settings.diarization && job.samples.isNotEmpty()) {
-            diarizeChannel.trySend(DiarizeJob(job.sessionId, id, job.samples))
+            diarizeChannel.trySend(DiarizeJob(job.sessionId, id, ownSamples))
         }
     }
 
@@ -2913,11 +2973,18 @@ class LiveController(private val app: App) {
         private const val DRAFT_INTERVAL_MS = 1200L
         /** 电平历史保存的窗口数（512 样本一个窗口，640 个约 20 秒）。 */
         private const val LEVEL_HISTORY = 640
-        /** 本句超过 5 秒后遇到停顿就切句；超过 8 秒在最近 3 秒最长的安静处强制切。 */
+        /** 本句超过 5 秒后遇到停顿就切句；超过 8 秒在最近 1 秒最长的安静处强制切。 */
         private const val SPLIT_SOFT_SAMPLES = 16000L * 5
         private const val SPLIT_HARD_SAMPLES = 16000L * 8
-        /** 至少连续这么多个安静窗口（5 × 32ms = 160ms）才算停顿；词中间的塞音闭塞只有 50–100ms。 */
-        private const val PAUSE_MIN_WINDOWS = 5
+        /** 本句刚过 5 秒时，至少连续这么多个安静窗口（6 × 32ms = 192ms）才算停顿。 */
+        private const val PAUSE_MIN_WINDOWS = 6
+        /** 本句超过这个长度后，128ms 的停顿也切。 */
+        private const val SPLIT_RELAX_SAMPLES = 16000L * 13 / 2
+        private const val PAUSE_RELAXED_WINDOWS = 4
+        /** 强制切分只在最近这么多个窗口（约 1 秒）里找切点，说完→切句不超过约 1 秒。 */
+        private const val HARD_SEARCH_WINDOWS = 32L
+        /** 长句切分后，下一段前面带上上一段结尾这么长的音频（0.6 秒）一起识别。 */
+        private const val SPLIT_CONTEXT_SAMPLES = 16000L * 6 / 10
         /** 预览最多识别本句最近 8 秒。 */
         private const val PREVIEW_MAX_SAMPLES = 16000 * 8
         /** 数人声窗口时最多要求电平高出底噪这么多倍（背景声大时不至于把正常说话挡在门外）。 */

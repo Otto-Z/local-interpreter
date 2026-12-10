@@ -1174,6 +1174,7 @@ name = "li-bench"
 version = "0.1.0"
 dependencies = [
  "core-asr",
+ "core-live",
  "core-llama",
  "serde_json",
  "tracing-subscriber",

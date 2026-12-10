@@ -43,6 +43,25 @@ pub fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
     &a[..end]
 }
 
+/// Locked start + newly computed tail of an incremental translation. The lock never ends in
+/// whitespace, so a space goes back in between when both sides are Latin letters or digits.
+pub fn fluid_join(stable: &str, tail: &str) -> String {
+    let latin = |c: Option<char>| c.is_some_and(|c| (c as u32) < 0x2E80 && c.is_alphanumeric());
+    if !stable.is_empty() && latin(stable.chars().last()) && latin(tail.chars().next()) {
+        format!("{stable} {tail}")
+    } else {
+        format!("{stable}{tail}")
+    }
+}
+
+/// Sentence or clause end after which a fluid translation is worth sending early.
+pub(crate) fn is_clause_end(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?' | '；' | ';'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +73,19 @@ mod tests {
         assert_eq!(words("用 GPU 跑"), 2);
         assert_eq!(words(" ,. "), 0);
         assert_eq!(words("今"), 1);
+    }
+
+    #[test]
+    fn joins_with_a_space_only_between_latin_words() {
+        assert_eq!(
+            fluid_join("Hello world", "and more"),
+            "Hello world and more"
+        );
+        assert_eq!(fluid_join("Hello world", ", and"), "Hello world, and");
+        assert_eq!(fluid_join("今天我想", "看看"), "今天我想看看");
+        assert_eq!(fluid_join("", "tail"), "tail");
+        assert_eq!(fluid_join("stable", ""), "stable");
+        assert_eq!(fluid_join("GPU", "跑"), "GPU跑");
     }
 
     #[test]

@@ -90,6 +90,28 @@ adb shell sh /data/local/tmp/li/run.sh asr \
 | `--gpu-layers 99` | 尝试把模型放到 GPU（只有编译了 GPU 后端时才生效） |
 | `--show-template` | 打印实际送进模型的完整提示词 |
 
+### 流体模式（边说边译）模拟
+
+`li-bench fluid` 按录音本来的速度（`--speed 1.5` 表示 1.5 倍语速）把音频一块块喂进去，走一遍 Rust 核心里的流体流程：流式识别出原文 → 每多几个词增量翻译一次（锁定的译文开头作为回答前缀，上一版的尾巴当推测解码的猜测）→ VAD 切句后整句重翻、替换草稿。它报告观众实际看到的延迟：
+
+- 说出一个词 → 原文上屏；
+- 说出 → 译文更新；
+- 一句说完 → 整句重翻完成；
+- 推测解码猜了多少 token、留下多少，省了多少次解码。
+
+先把流式识别模型（sherpa-onnx 官方 Release `asr-models` 里的 `sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05`，或同名的 160ms 版）解压后推到平板：
+
+```bash
+adb push sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05 /data/local/tmp/li/xasr
+# 正常语速，再用 --no-draft 跑一遍做对比（两次之间让平板凉一会儿）
+adb shell sh /data/local/tmp/li/run.sh fluid \
+    --model /data/local/tmp/li/Hy-MT2-1.8B-Q4_K_M.gguf --xasr /data/local/tmp/li/xasr \
+    --sensevoice /data/local/tmp/li/sensevoice --wav /data/local/tmp/li/sim_en.wav \
+    --json /data/local/tmp/li/fluid-q4.json
+```
+
+常用选项：`--speed 1.5`、`--no-draft`（关推测解码）、`--no-tune`（固定步长）、`--step 3`、`--asr-threads 2`、`--verbose`（逐条打印）。不给 `--sensevoice` 时，句末原文用流式模型对整句重新识别。
+
 ## 4. 在电脑上跑
 
 不接平板也能在 Mac / Linux 上跑同一套测试（Mac 上会自动用 Metal）：

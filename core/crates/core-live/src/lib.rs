@@ -10,9 +10,11 @@ mod pacer;
 mod queue;
 mod stable;
 mod text;
+mod trigger;
 
 pub use context::{context_text, CONTEXT_MAX_CJK, CONTEXT_MAX_LATIN};
 pub use pacer::{FluidPacer, PacerChange};
 pub use queue::{Entry, JobKind, Offer, TranslateQueue};
 pub use stable::StablePrefix;
-pub use text::{common_prefix, words};
+pub use text::{common_prefix, fluid_join, words};
+pub use trigger::{FluidTrigger, FLUID_MIN_WORDS};

@@ -122,11 +122,13 @@ cat > "$OUT_DIR/run.sh" <<'EOF'
 # Usage (on the device):
 #   sh run.sh --model /data/local/tmp/li/model.gguf [options]      translation speed
 #   sh run.sh asr --sensevoice /data/local/tmp/li/sensevoice [options]  speech recognition speed
+#   sh run.sh fluid --model ... --xasr /data/local/tmp/li/xasr [options]   live fluid pipeline
 DIR=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-if [ "$1" = "asr" ]; then
+if [ "$1" = "asr" ] || [ "$1" = "fluid" ]; then
+  MODE="$1"
   shift
-  exec "$DIR/li-bench" asr --lib-dir "$DIR" "$@"
+  exec "$DIR/li-bench" "$MODE" --lib-dir "$DIR" "$@"
 fi
 exec "$DIR/li-bench" --lib-dir "$DIR" "$@"
 EOF

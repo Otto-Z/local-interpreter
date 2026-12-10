@@ -116,6 +116,10 @@ jobs:
             --wav android/app/src/main/assets/test_zh.wav --vad android/app/src/main/assets/silero_vad.onnx \
             --threads 2 --json "$RUNNER_TEMP/asr.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); r=d['results']; assert r and all(x['text'] for x in r), d" "$RUNNER_TEMP/asr.json"
+          cargo run --release -p li-bench -- fluid --model "$LI_TINY_GGUF" --xasr "$STREAMING_ASR_DIR" \
+            --lib-dir "$SHERPA_ONNX_LIB" --wav android/app/src/main/assets/test_zh.wav \
+            --vad android/app/src/main/assets/silero_vad.onnx --speed 4 --threads 2 --json "$RUNNER_TEMP/fluid.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['sentences'] >= 1 and d['src_ms']['median'] is not None, {k: v for k, v in d.items() if k != 'events'}" "$RUNNER_TEMP/fluid.json"
       - name: Verify UniFFI Swift & Kotlin Binding Generation
         run: |
           cargo build -p core-ffi

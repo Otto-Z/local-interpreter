@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 mod asr;
+mod fluid;
 
 use core_llama::prompts::hy_mt2_translation;
 use core_llama::{ChatPrompt, GenerateParams, Generation, LlamaModel, ModelConfig};
@@ -71,6 +72,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: li-bench --model FILE.gguf [options]\n\
          \x20      li-bench asr --sensevoice DIR [options]   (speech recognition; see `li-bench asr --help`)\n\
+         \x20      li-bench fluid --model FILE.gguf --xasr DIR [options]   (live fluid pipeline; see `li-bench fluid --help`)\n\
          \n\
          --lib-dir DIR          directory with the ggml backend .so files (Android)\n\
          --threads 3,4,5        decode thread counts to test (default 4)\n\
@@ -253,6 +255,10 @@ fn main() {
         .init();
     if std::env::args().nth(1).as_deref() == Some("asr") {
         asr::run(std::env::args().skip(2));
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("fluid") {
+        fluid::run(std::env::args().skip(2));
         return;
     }
     let args = parse_args();

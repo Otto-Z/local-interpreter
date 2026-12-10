@@ -458,7 +458,8 @@ fun formatStats(st: LongArray): String {
     val decodeMs = st[4] / 1000
     val pps = if (st[2] > 0) newTokens * 1_000_000.0 / st[2] else 0.0
     val tps = if (st[4] > 0) st[3] * 1_000_000.0 / st[4] else 0.0
-    return "prompt=${st[0]}(缓存${st[1]}) prefill=${prefillMs}ms(%.0f tok/s) gen=${st[3]} decode=${decodeMs}ms(%.1f tok/s) 首字=${st[5] / 1000}ms"
+    val spec = if (st.size >= 8 && st[6] > 0) " 猜测核对=${st[6]} 猜中=${st[7]}" else ""
+    return "prompt=${st[0]}(缓存${st[1]}) prefill=${prefillMs}ms(%.0f tok/s) gen=${st[3]} decode=${decodeMs}ms(%.1f tok/s) 首字=${st[5] / 1000}ms$spec"
         .let { String.format(java.util.Locale.US, it, pps, tps) }
 }
 
@@ -601,6 +602,8 @@ class LocalLlm(
         assistantPrefix: String? = null,
         onToken: ((String) -> Unit)? = null,
         background: Boolean = false,
+        /** 投机解码的猜测，见 [LlamaNative.generate]。 */
+        draft: String? = null,
     ): String {
         if (!ensureLoaded()) {
             throw IllegalStateException("$label 模型加载失败（文件损坏或内存不足）")
@@ -615,7 +618,7 @@ class LocalLlm(
                     // 与 withForegroundPriority 互斥：已有用户请求在等这个模型时，本次不再让路。
                     synchronized(priorityLock) { n.setBackground(background && foregroundWaiters == 0) }
                     try {
-                        n.generate(system, user, maxTokens, temperature, assistantPrefix) { piece ->
+                        n.generate(system, user, maxTokens, temperature, assistantPrefix, draft) { piece ->
                             if (job?.isCancelled == true) n.cancel()
                             onToken?.invoke(piece)
                         }.also {
@@ -1106,6 +1109,11 @@ class LlmService(private val app: App) {
      * null = 按设置里的 modelVariant。
      */
     @Volatile var debugVariant: String? = null
+    /**
+     * 内置翻译用上一版译文当猜测做投机解码（贪心解码，结果和不用时一样，只是更快）。
+     * 仅调试包可以用 adb --ez li_spec false 关掉做对比，不保存。
+     */
+    @Volatile var speculative: Boolean = true
     @Volatile private var translatorThreads: Int = 0
     @Volatile private var translatorUseGpu: Boolean = false
     @Volatile private var assistant: LocalLlm? = null
@@ -1531,6 +1539,11 @@ class LlmService(private val app: App) {
         assistantPrefix: String? = null,
         /** 只用于内置模型：背景信息（流体模式里上一段原文），用 Hy-MT2 的「背景信息」写法。 */
         background: String? = null,
+        /**
+         * 只用于内置模型：这句话上一版的译文（不含 [assistantPrefix]），当投机解码的猜测。
+         * 贪心解码下结果和不给一样，猜中的部分一次核对完，省掉逐字解码的时间。
+         */
+        draft: String? = null,
         onToken: ((String) -> Unit)? = null,
     ): String {
         if (text.isBlank()) return ""
@@ -1615,6 +1628,7 @@ class LlmService(private val app: App) {
                                 system, userPrompt, maxTokens, temperature,
                                 assistantPrefix = assistantPrefix?.takeIf { it.isNotEmpty() },
                                 onToken = stream,
+                                draft = draft?.takeIf { speculative && it.isNotBlank() },
                             )
                             if (llm.loaded) _translatorStatus.value = "内置模型就绪"
                             out

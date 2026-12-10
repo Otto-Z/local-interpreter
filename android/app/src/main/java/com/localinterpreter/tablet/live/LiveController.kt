@@ -1988,9 +1988,12 @@ class LiveController(private val app: App) {
         var firstAt = 0L
         var lastUiPushAt = 0L
         // 流体模式：记下这一行原来的草稿译文（增量翻译的结果），整句译文出来后和它对照，统计「怪草稿」。
-        val fluidDraft = if (fluid != null && !backfill) {
+        // 这一行已有的草稿译文（流体模式的增量译文，或普通模式的预览译文）：整句重译时当投机解码的猜测。
+        val rowDraft = if (!backfill && job.mergedIds.isEmpty()) {
             _state.value.segments.firstOrNull { it.id == job.segmentId }?.takeIf { it.draftTgt }?.tgt
+                ?.takeIf { it.isNotBlank() && it != TGT_MERGED && it != TGT_BACKFILL }
         } else null
+        val fluidDraft = if (fluid != null) rowDraft else null
         finalTranslating = true
         val translationStartedAt = SystemClock.elapsedRealtime()
         val queuedMs = translationStartedAt - job.finalizedAt
@@ -2023,6 +2026,7 @@ class LiveController(private val app: App) {
                 temperature = if (cfg.llmMode == SettingsData.MODE_API) 0.1f else 0.0f,
                 config = cfg,
                 context = prevContext,
+                draft = rowDraft,
             ) { piece ->
                 val now = SystemClock.elapsedRealtime()
                 val isFirst = sb.isEmpty() && firstAt == 0L
@@ -2069,7 +2073,8 @@ class LiveController(private val app: App) {
                 AppLog.d(
                     "Live",
                     "译文完成$tag seg=${job.segmentId} 说完→完成=${if (job.audioEndAt > 0L) now - job.audioEndAt else -1}ms " +
-                        "翻译用时=${now - translationStartedAt}ms 原文${job.text.length}字 译文${finalText.length}字",
+                        "翻译用时=${now - translationStartedAt}ms 原文${job.text.length}字 译文${finalText.length}字 " +
+                        "猜测=${rowDraft?.length ?: 0}字",
                 )
             }
             if (fluidDraft != null) {
@@ -2284,6 +2289,8 @@ class LiveController(private val app: App) {
                 maxTokens = DRAFT_MAX_TOKENS,
                 temperature = 0.0f,
                 allowEmpty = true,
+                // 同一句上一版预览译文当投机解码的猜测（预览原文是越说越长的同一句）。
+                draft = _state.value.let { st -> st.partialTgt.takeIf { st.partialDraft && it.isNotBlank() } },
             ) { piece ->
                 if (job.generation != draftGeneration || job.text != lastPartialText ||
                     translateQueue.pending() > 0 || finalPending.get() > 0
@@ -3354,6 +3361,8 @@ class LiveController(private val app: App) {
         var doneSeq = 0
         var capCheckedAt = 0L
         var epochBackground: String? = null
+        // 这一段上一次的完整增量译文：下一次去掉锁定的开头，剩下的当投机解码的猜测。
+        var lastDisplay: String? = null
         val finalBusy = { finalPending.get() > 0 || translateQueue.inFlightKind() != null || translateQueue.pending() > 0 }
         for (signal in fs.signal) {
             while (finalBusy()) delay(25)
@@ -3389,6 +3398,7 @@ class LiveController(private val app: App) {
             if (firstInEpoch) {
                 prefix.reset()
                 prefixEpoch = job.epoch
+                lastDisplay = null
                 // 背景信息在这一段第一次增量翻译时定下来，后面不再换：换了提示词开头就变了，模型缓存用不上，
                 // 这台平板上预填只有约 30 字/秒，整段重新预填要多等一秒多。
                 epochBackground = if (fs.useContext) fs.context?.takeIf { it.epoch == job.epoch }?.text else null
@@ -3397,6 +3407,10 @@ class LiveController(private val app: App) {
             doneSeq = job.seq
             val stable = prefix.stable
             val background = epochBackground
+            val guess = lastDisplay?.takeIf { it.length > stable.length && it.startsWith(stable) }
+                ?.substring(stable.length)
+                // fluidJoin 在拉丁字母之间补的空格不是模型输出的。
+                ?.let { if (stable.isNotEmpty() && it.startsWith(" ")) it.drop(1) else it }
             val lang = if (sourceLangPref != "auto") sourceLangPref else guessLanguage(job.text)
             val started = SystemClock.elapsedRealtime()
             var firstAt = 0L
@@ -3415,6 +3429,7 @@ class LiveController(private val app: App) {
                     allowEmpty = true,
                     assistantPrefix = stable,
                     background = background,
+                    draft = guess,
                 ) { piece ->
                     if (stale()) {
                         if (!finalTranslating) app.llm.cancelTranslation()
@@ -3447,6 +3462,7 @@ class LiveController(private val app: App) {
             }
             if (tail.isBlank() && stable.isEmpty()) continue
             val display = fluidJoin(stable, tail.trim())
+            lastDisplay = display
             val newStable = prefix.update(display)
             _state.update {
                 if (it.sessionId == fs.sessionId && it.running && !stale()) {
@@ -3460,7 +3476,7 @@ class LiveController(private val app: App) {
                 "增量译文 e=${job.epoch} #${job.seq} 词=${job.words} 跳过=$skipped 说出→译文上屏=${(nowAt - job.lastWordAt) / 16}ms " +
                     "等待=${started - job.createdAt}ms 翻译=${done - started}ms 首字=${if (firstAt > 0) firstAt - started else -1}ms " +
                     "锁定=${stable.length}→${newStable.length}字 尾=${display.length - stable.length}字 " +
-                    "步长=${fs.step()} 背景=${background?.length ?: 0}字 译=${display.takeLast(20)}",
+                    "步长=${fs.step()} 背景=${background?.length ?: 0}字 猜测=${guess?.length ?: 0}字 译=${display.takeLast(20)}",
             )
             // 每段第一次增量翻译要从头预填（模型缓存里是上一句的整句重译），比后面几次慢得多，不算进均值。
             if (fs.tune && !firstInEpoch) fs.pacer.onTranslate(done - started, done)?.let { AppLog.d("Fluid", "增量步长 $it") }

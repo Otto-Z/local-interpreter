@@ -51,8 +51,9 @@ struct LlamaContext {
     int32_t gpu_layers = 0;
     // Timing of the last generate() call, read by the app for diagnostics and the speed test:
     // prompt tokens, of which reused from the KV prefix cache, prefill time, generated tokens,
-    // decode time, time from the call to the first emitted token (all times in microseconds).
-    int64_t last_stats[6] = {0, 0, 0, 0, 0, 0};
+    // decode time, time from the call to the first emitted token (all times in microseconds),
+    // guessed tokens checked by speculative decoding, of which accepted.
+    int64_t last_stats[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     // Optional placement of the compute threads: CPU affinity mask (0 = let the scheduler decide)
     // and nice value (0 = unchanged). Applied at the start of every generate() because each calling
     // thread gets its own OpenMP worker team.
@@ -106,6 +107,13 @@ struct ForegroundScope {
 // Background prompts are fed in small chunks so the gate can engage within about a second
 // even while a long (multi-thousand token) assistant prompt is being prefilled.
 static const int32_t BACKGROUND_PREFILL_CHUNK = 32;
+// Speculative decoding with a text guess: how many guessed tokens to check in one pass. Starts at
+// SPEC_START, doubles while every guess is right (up to SPEC_MAX), halves after a miss (down to
+// SPEC_MIN). SPEC_REALIGN = how far ahead in the guess to look when the model leaves out a word.
+static const int32_t SPEC_START = 6;
+static const int32_t SPEC_MIN = 2;
+static const int32_t SPEC_MAX = 32;
+static const size_t SPEC_REALIGN = 4;
 
 static bool llama_abort_cb(void *data) {
     auto *h = static_cast<LlamaContext *>(data);
@@ -513,7 +521,7 @@ static std::string format_prompt(LlamaContext *h, const std::string &system,
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         JNIEnv *env, jclass, jlong handle, jstring jsystem, jstring juser,
-        jint maxTokens, jfloat temperature, jobject callback, jstring jassistantPrefix) {
+        jint maxTokens, jfloat temperature, jobject callback, jstring jassistantPrefix, jstring jdraft) {
     auto *h = reinterpret_cast<LlamaContext *>(handle);
     if (!h) return env->NewStringUTF("");
     std::lock_guard<std::mutex> lock(h->mutex);
@@ -681,21 +689,33 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         cbMethod = env->GetMethodID(cbClass, "onToken", "(Ljava/lang/String;)V");
     }
 
+    // Speculative decoding with a text guess, e.g. the previous translation of the same sentence
+    // (the incremental draft, or the preview translation). The guessed tokens are checked in one
+    // batch; the ones the model agrees with are kept, so the output is the same as plain greedy
+    // decoding, only the agreeing stretch costs one batched pass instead of one pass per token.
+    // Only with greedy decoding: with sampling the result would depend on the guess.
+    std::vector<llama_token> draft;
+    if (jdraft && temperature <= 0.05f) {
+        const std::string d = jstring_to_string(env, jdraft);
+        if (!d.empty()) draft = common_tokenize(h->ctx, d, false, false);
+    }
+
     std::string pending;
     pending.reserve(32);
     int32_t generated = 0;
     llama_batch &single = h->single_batch;
-    while (generated < maxTokens) {
-        if (h->cancel.load(std::memory_order_relaxed)) break;
-        if (n_past >= h->n_ctx - 1) break;
 
-        llama_token id = llama_sampler_sample(smpl, h->ctx, -1);
-        if (id == eos_token || id == eot_token || llama_vocab_is_eog(vocab, id)) {
-            llama_sampler_accept(smpl, id);
-            break;
-        }
+    auto is_eog = [&](llama_token id) {
+        return id == eos_token || id == eot_token || llama_vocab_is_eog(vocab, id);
+    };
+    // Same calls as before speculative decoding existed (sample, which accepts, then accept again),
+    // so the repetition penalty sees exactly the same history either way.
+    auto sample_at = [&](int32_t idx) {
+        llama_token id = llama_sampler_sample(smpl, h->ctx, idx);
         llama_sampler_accept(smpl, id);
-
+        return id;
+    };
+    auto emit = [&](llama_token id) {
         char stackbuf[256];
         std::vector<char> dyn;
         const char *src = stackbuf;
@@ -705,48 +725,147 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
             n = llama_token_to_piece(vocab, id, dyn.data(), (int32_t) dyn.size(), 0, false);
             src = dyn.data();
         }
-        if (n > 0) {
-            pending.append(src, (size_t) n);
-            const size_t flush_len = utf8_flushable_len(pending);
-            if (flush_len > 0 && h->last_stats[5] == 0) h->last_stats[5] = ggml_time_us() - call_start_us;
-            if (flush_len > 0) {
-                std::string piece = pending.substr(0, flush_len);
-                pending.erase(0, flush_len);
-                full += piece;
-                if (callback && cbMethod) {
-                    jstring js = to_jstring(env, piece);
-                    env->CallVoidMethod(callback, cbMethod, js);
-                    env->DeleteLocalRef(js);
-                    if (env->ExceptionCheck()) {
-                        env->ExceptionClear();
-                        callback = nullptr;
+        if (n <= 0) return;
+        pending.append(src, (size_t) n);
+        const size_t flush_len = utf8_flushable_len(pending);
+        if (flush_len > 0 && h->last_stats[5] == 0) h->last_stats[5] = ggml_time_us() - call_start_us;
+        if (flush_len == 0) return;
+        std::string piece = pending.substr(0, flush_len);
+        pending.erase(0, flush_len);
+        full += piece;
+        if (callback && cbMethod) {
+            jstring js = to_jstring(env, piece);
+            env->CallVoidMethod(callback, cbMethod, js);
+            env->DeleteLocalRef(js);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                callback = nullptr;
+            }
+        }
+    };
+    // After a failed decode keep the intact prompt so the next translation still hits the KV cache.
+    auto drop_generated_kv = [&]() {
+        if (h->cached_tokens.empty() ||
+            !llama_memory_seq_rm(mem, 0, (llama_pos) h->cached_tokens.size(), -1)) {
+            h->cached_tokens.clear();
+            llama_memory_clear(mem, false);
+        }
+    };
+
+    size_t dj = 0;              // next guessed token to compare with
+    int32_t spec_len = SPEC_START;
+    int64_t spec_checked = 0;
+    int64_t spec_accepted = 0;
+    llama_token id = 0;
+    bool have_id = false;       // id was already sampled (from a checked batch)
+    while (generated < maxTokens) {
+        if (h->cancel.load(std::memory_order_relaxed)) break;
+        if (n_past >= h->n_ctx - 1) break;
+
+        if (!have_id) id = sample_at(-1);
+        have_id = false;
+        if (is_eog(id)) break;
+        emit(id);
+        generated++;
+
+        // Keep the guess lined up with the output. If the model left out a guessed word, skip ahead to
+        // where it continues; if it added a word, keep the position and try again on the next token.
+        bool aligned = false;
+        if (dj < draft.size()) {
+            if (draft[dj] == id) {
+                dj++;
+                aligned = true;
+            } else {
+                for (size_t k = dj + 1; k < draft.size() && k <= dj + SPEC_REALIGN; ++k) {
+                    if (draft[k] == id) {
+                        dj = k + 1;
+                        aligned = true;
+                        break;
                     }
                 }
             }
         }
-
+        if (generated >= maxTokens) break;
         if (!yield_to_foreground()) break;
-        single.token[0] = id;
-        single.pos[0] = n_past;
-        single.n_seq_id[0] = 1;
-        single.seq_id[0][0] = 0;
-        single.logits[0] = true;
-        single.n_tokens = 1;
-        rc = llama_decode(h->ctx, single);
+
+        int32_t m = 0;
+        if (aligned && dj < draft.size()) {
+            m = std::min<int32_t>(spec_len, (int32_t) (draft.size() - dj));
+            m = std::min<int32_t>(m, maxTokens - generated);
+            m = std::min<int32_t>(m, h->n_ctx - 2 - n_past);
+            m = std::min<int32_t>(m, h->n_batch - 1);
+            if (m < 0) m = 0;
+        }
+        if (m == 0) {
+            single.token[0] = id;
+            single.pos[0] = n_past;
+            single.n_seq_id[0] = 1;
+            single.seq_id[0][0] = 0;
+            single.logits[0] = true;
+            single.n_tokens = 1;
+            rc = llama_decode(h->ctx, single);
+            if (rc != 0) {
+                if (!h->cancel.load(std::memory_order_relaxed)) LOGE("token decode failed: %d", rc);
+                drop_generated_kv();
+                break;
+            }
+            n_past++;
+            continue;
+        }
+
+        // Check id + m guessed tokens in one pass; logits for every position.
+        batch.token[0] = id;
+        batch.pos[0] = n_past;
+        batch.n_seq_id[0] = 1;
+        batch.seq_id[0][0] = 0;
+        batch.logits[0] = true;
+        for (int32_t k = 0; k < m; ++k) {
+            batch.token[k + 1] = draft[dj + k];
+            batch.pos[k + 1] = n_past + 1 + k;
+            batch.n_seq_id[k + 1] = 1;
+            batch.seq_id[k + 1][0] = 0;
+            batch.logits[k + 1] = true;
+        }
+        batch.n_tokens = m + 1;
+        rc = llama_decode(h->ctx, batch);
         if (rc != 0) {
-            if (!h->cancel.load(std::memory_order_relaxed)) {
-                LOGE("token decode failed: %d", rc);
-            }
-            // Keep intact prompt prefix tokens so the next translation still hits KV cache.
-            if (h->cached_tokens.empty() ||
-                !llama_memory_seq_rm(mem, 0, (llama_pos) h->cached_tokens.size(), -1)) {
-                h->cached_tokens.clear();
-                llama_memory_clear(mem, false);
-            }
+            if (!h->cancel.load(std::memory_order_relaxed)) LOGE("draft decode failed: %d", rc);
+            drop_generated_kv();
             break;
         }
-        n_past++;
-        generated++;
+        n_past++;  // id is in the KV cache now
+        spec_checked += m;
+        int32_t k = 0;
+        bool stop = false;
+        for (; k < m; ++k) {
+            const llama_token t = sample_at(k);
+            if (!is_eog(t) && t == draft[dj]) {
+                emit(t);
+                generated++;
+                dj++;
+                n_past++;
+                spec_accepted++;
+                if (generated >= maxTokens || h->cancel.load(std::memory_order_relaxed)) {
+                    stop = true;
+                    break;
+                }
+                continue;
+            }
+            // The model disagrees from here: the KV entries after the last kept token are guesses.
+            llama_memory_seq_rm(mem, 0, n_past, -1);
+            id = t;
+            have_id = true;
+            break;
+        }
+        if (stop) break;
+        if (k == m) {
+            // Every guess was right: the logits after the last one give the next token for free.
+            id = sample_at(m);
+            have_id = true;
+            spec_len = std::min(spec_len * 2, SPEC_MAX);
+        } else {
+            spec_len = std::max(SPEC_MIN, spec_len / 2);
+        }
     }
 
     if (!pending.empty()) {
@@ -761,6 +880,8 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
 
     h->last_stats[3] = generated;
     h->last_stats[4] = ggml_time_us() - decode_start_us;
+    h->last_stats[6] = spec_checked;
+    h->last_stats[7] = spec_accepted;
     llama_sampler_free(smpl);
     if (cbClass) env->DeleteLocalRef(cbClass);
     return to_jstring(env, full);
@@ -779,10 +900,10 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_nativeSetThreadPolicy(JNIEnv *,
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_nativeLastStats(JNIEnv *env, jclass, jlong handle) {
     auto *h = reinterpret_cast<LlamaContext *>(handle);
-    jlongArray out = env->NewLongArray(6);
+    jlongArray out = env->NewLongArray(8);
     if (h && out) {
         std::lock_guard<std::mutex> lock(h->mutex);
-        env->SetLongArrayRegion(out, 0, 6, reinterpret_cast<const jlong *>(h->last_stats));
+        env->SetLongArrayRegion(out, 0, 8, reinterpret_cast<const jlong *>(h->last_stats));
     }
     return out;
 }

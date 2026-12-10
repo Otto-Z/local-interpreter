@@ -149,6 +149,14 @@ class MainActivity : ComponentActivity() {
             // 马上换上并预热，免得第一句真实字幕等模型加载。
             (application as App).llm.warmUpTranslator()
         }
+        // 仅可调试安装包：--ez li_spec false 关掉投机解码做对比（默认开，不保存）。
+        if (intent?.hasExtra("li_spec") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_spec", true)
+            (application as App).llm.speculative = on
+            com.localinterpreter.tablet.util.AppLog.d("LLM", "调试开关 投机解码=$on")
+        }
         // 仅可调试安装包：--ei li_fluid_asr_threads 2 流式识别线程数（默认 1，不保存，下一场同传生效）。
         if (intent?.hasExtra("li_fluid_asr_threads") == true &&
             applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0

@@ -1101,6 +1101,11 @@ class LlmService(private val app: App) {
     @Volatile private var warmUpJob: Job? = null
     @Volatile private var translator: LocalLlm? = null
     @Volatile private var translatorPath: String = ""
+    /**
+     * 仅调试包（adb --es li_llm_variant q4/q2/off）：临时换内置翻译模型做对比，不写进设置，App 重启就没了。
+     * null = 按设置里的 modelVariant。
+     */
+    @Volatile var debugVariant: String? = null
     @Volatile private var translatorThreads: Int = 0
     @Volatile private var translatorUseGpu: Boolean = false
     @Volatile private var assistant: LocalLlm? = null
@@ -1148,8 +1153,9 @@ class LlmService(private val app: App) {
     }
 
     private fun localTranslator(s: SettingsData = app.settings.value): LocalLlm? {
-        val file = app.models.translatorModel(s.modelVariant)
-        val kind = app.models.kindFor(s.modelVariant)
+        val variant = debugVariant ?: s.modelVariant
+        val file = app.models.translatorModel(variant)
+        val kind = app.models.kindFor(variant)
         val problem = app.models.fileProblem(kind)
         if (problem != null) {
             _translatorStatus.value = "翻译模型异常：$problem"
@@ -1158,7 +1164,7 @@ class LlmService(private val app: App) {
         }
         val path = file.absolutePath
         // 只有翻译模型上 GPU：识别（sherpa-onnx）和助教都留在 CPU，三者互不抢同一块硬件。
-        val gpu = s.useGpu && gpuEligible(s)
+        val gpu = s.useGpu && variant == "q4"
         if (translator?.loaded == true && translatorPath == path &&
             translatorThreads == s.llmThreads && translatorUseGpu == gpu
         ) return translator
@@ -1533,7 +1539,7 @@ class LlmService(private val app: App) {
         AppLog.d(
             "LLM",
             "翻译请求 mode=${s.llmMode} " +
-                "model=${if (s.llmMode == SettingsData.MODE_API) s.apiModel else "Hy-MT2/${s.modelVariant}"} " +
+                "model=${if (s.llmMode == SettingsData.MODE_API) s.apiModel else "Hy-MT2/${debugVariant ?: s.modelVariant}"} " +
                 "base=${if (s.llmMode == SettingsData.MODE_API) s.apiBaseUrl else "local"} " +
                 "src=$srcLang target=$tgt text=${text.length}字 ctx=${context.length}字 glossary=${glossary.length}字",
         )

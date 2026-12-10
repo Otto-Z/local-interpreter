@@ -1344,7 +1344,7 @@ fun SettingsScreen(
                                                 checked = settings.latencyProbe,
                                                 onChange = { v -> app.settings.update { it.copy(latencyProbe = v) } },
                                             )
-                                            // 仅可调试安装包：流体模式原型入口（不保存，App 重启后回到关闭）。
+                                            // 仅可调试安装包：流体模式原型入口（默认开，记住上次的选择）。
                                             if (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
                                                 val fluidOn by app.live.fluidDebug.collectAsStateWithLifecycle()
                                                 SwitchRow(

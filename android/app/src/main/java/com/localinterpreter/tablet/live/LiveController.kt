@@ -267,9 +267,12 @@ class LiveController(private val app: App) {
     }
     /**
      * 仅调试包：流体模式原型开关（x-asr 流式原文 + Hy-MT2 增量译文，句末仍用 SenseVoice + 整句重译替换）。
-     * 不持久化，App 重启后回到关闭；正式包里永远不生效。下一场同传开始时读取。
+     * 调试包默认打开并记住上次的选择（存在 debug 偏好里，App 重启后不变）；正式包里永远不生效。下一场同传开始时读取。
      */
     val fluidDebug = MutableStateFlow(false)
+    private val debugPrefs by lazy { app.getSharedPreferences("debug", android.content.Context.MODE_PRIVATE) }
+    /** 仅调试包：流式识别（x-asr）用几个线程，默认 [FLUID_ASR_THREADS]。不保存；换了之后下一场同传开始时重新加载模型。 */
+    val fluidAsrThreads = MutableStateFlow(FLUID_ASR_THREADS)
     /**
      * 仅调试包：流体模式第二版的改进（快切句时不发新的增量翻译、翻译变慢时放慢步长）。
      * 关掉就是第一版的行为，用来对比；默认开。「带前文」另有开关 [fluidContext]。
@@ -284,17 +287,29 @@ class LiveController(private val app: App) {
     @Volatile private var fluid: FluidSession? = null
     /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
     private var fluidRecognizer: com.k2fsa.sherpa.onnx.OnlineRecognizer? = null
+    private var fluidRecognizerThreads = 0
     private val fluidModelLock = Any()
 
     private fun fluidModel(): com.k2fsa.sherpa.onnx.OnlineRecognizer? = synchronized(fluidModelLock) {
-        fluidRecognizer ?: FluidAsr.loadRecognizer(FluidAsr.modelDir(app.getExternalFilesDir(null)), FLUID_ASR_THREADS)
-            .also { fluidRecognizer = it }
+        val threads = fluidAsrThreads.value
+        // 线程数换了就重新加载（只在开场时调用，这时没有流式识别在用旧模型）。
+        if (fluidRecognizer != null && fluidRecognizerThreads != threads && fluid == null) {
+            fluidRecognizer?.release()
+            fluidRecognizer = null
+        }
+        fluidRecognizer ?: FluidAsr.loadRecognizer(FluidAsr.modelDir(app.getExternalFilesDir(null)), threads)
+            .also {
+                fluidRecognizer = it
+                fluidRecognizerThreads = threads
+            }
     }
 
     init {
         if (debugBuild) {
+            fluidDebug.value = debugPrefs.getBoolean(PREF_FLUID, true)
             scope.launch(Dispatchers.IO) {
                 fluidDebug.collect { on ->
+                    debugPrefs.edit().putBoolean(PREF_FLUID, on).apply()
                     if (on) {
                         fluidModel()
                     } else synchronized(fluidModelLock) {
@@ -436,7 +451,7 @@ class LiveController(private val app: App) {
         AppLog.d(
             "Live",
             "开始同传 source=$source course=${courseId ?: "-"} src=${settings.sourceLang} tgt=${settings.targetLang} " +
-                "mode=${settings.llmMode}/${settings.modelVariant} asrThreads=${settings.asrThreads} llmThreads=${settings.llmThreads} " +
+                "mode=${settings.llmMode}/${settings.modelVariant}${app.llm.debugVariant?.let { "→调试临时用$it" } ?: ""} asrThreads=${settings.asrThreads} llmThreads=${settings.llmThreads} " +
                 "pause=${settings.pauseMs} noise=${settings.noiseSuppression} ctx=${settings.translationContext} " +
                 "draft=${settings.draftTranslate} diar=${settings.diarization} " +
                 "correct=${settings.autoCorrect} assistant=${settings.assistantEnabled}/${settings.analysisMode} " +
@@ -3283,7 +3298,11 @@ class LiveController(private val app: App) {
         fs.loop = scope.launch(Dispatchers.Default) { fluidTranslateLoop(fs) }
         fluid = fs
         _state.update { if (it.sessionId == sessionId) it.copy(fluid = true) else it }
-        AppLog.d("Fluid", "流体模式开启 session=$sessionId 每${FLUID_STEP_WORDS}词增量翻译 第二版改进=${fs.tune} 带前文=${fs.useContext}")
+        AppLog.d(
+            "Fluid",
+            "流体模式开启 session=$sessionId 每${FLUID_STEP_WORDS}词增量翻译 第二版改进=${fs.tune} 带前文=${fs.useContext} " +
+                "识别线程=$fluidRecognizerThreads",
+        )
         return fs
     }
 
@@ -3593,6 +3612,7 @@ class LiveController(private val app: App) {
         /** 增量翻译只算尾巴，给够一整句的余量即可。 */
         private const val FLUID_MAX_TOKENS = 96
         private const val FLUID_ASR_THREADS = 1
+        private const val PREF_FLUID = "fluid"
         /** 句子不到 5 秒时，电平连续低这么多个窗口（160ms）就算停顿正在形成，先不发新的增量翻译。 */
         private const val FLUID_HOLD_QUIET_WINDOWS = 5
         /** 等切句最多等这么久，没切就照常翻。 */

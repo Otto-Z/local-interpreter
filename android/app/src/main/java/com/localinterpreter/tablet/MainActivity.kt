@@ -115,7 +115,7 @@ class MainActivity : ComponentActivity() {
 
     /** 仅可调试安装包：adb 传入 li_bench 参数时在应用进程内跑翻译测速（见 DevBench）。 */
     private fun maybeStartDevBench(intent: Intent?) {
-        // 仅可调试安装包：--ez li_fluid true/false 打开/关闭流体模式原型（下一场同传生效，App 重启后回到关闭）。
+        // 仅可调试安装包：--ez li_fluid true/false 打开/关闭流体模式原型（下一场同传生效；调试包默认开，选择会被记住）。
         if (intent?.hasExtra("li_fluid") == true &&
             applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         ) {
@@ -138,6 +138,24 @@ class MainActivity : ComponentActivity() {
             val on = intent.getBooleanExtra("li_fluid_ctx", false)
             (application as App).live.fluidContext.value = on
             com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 带前文=$on")
+        }
+        // 仅可调试安装包：--es li_llm_variant q4/q2/off 临时换内置翻译模型（不写进设置，App 重启就恢复）。
+        if (intent?.hasExtra("li_llm_variant") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val v = intent.getStringExtra("li_llm_variant")?.takeIf { it == "q4" || it == "q2" }
+            (application as App).llm.debugVariant = v
+            com.localinterpreter.tablet.util.AppLog.d("LLM", "调试开关 临时翻译模型=${v ?: "按设置"}")
+            // 马上换上并预热，免得第一句真实字幕等模型加载。
+            (application as App).llm.warmUpTranslator()
+        }
+        // 仅可调试安装包：--ei li_fluid_asr_threads 2 流式识别线程数（默认 1，不保存，下一场同传生效）。
+        if (intent?.hasExtra("li_fluid_asr_threads") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val n = intent.getIntExtra("li_fluid_asr_threads", 1).coerceIn(1, 4)
+            (application as App).live.fluidAsrThreads.value = n
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流式识别线程=$n")
         }
         intent?.getStringExtra("li_sim")?.let { name ->
             // 仅可调试安装包：用 WAV 模拟麦克风跑一场同传（见 DevBench.startSimulatedLive）。

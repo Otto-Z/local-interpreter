@@ -10,6 +10,10 @@ on:
       - "cloud/**"
       - "macos/**"
       - "scripts/**"
+      - "tools/make_tiny_gguf.py"
+      - "android/vendor/llama.cpp/**"
+      - "android/vendor/sherpa/**"
+      - "android/app/src/main/assets/**"
       - ".github/workflows/rust-and-macos.yml"
   pull_request:
     paths:
@@ -19,6 +23,10 @@ on:
       - "cloud/**"
       - "macos/**"
       - "scripts/**"
+      - "tools/make_tiny_gguf.py"
+      - "android/vendor/llama.cpp/**"
+      - "android/vendor/sherpa/**"
+      - "android/app/src/main/assets/**"
       - ".github/workflows/rust-and-macos.yml"
   workflow_dispatch:
     inputs:
@@ -39,6 +47,9 @@ jobs:
   rust-core-and-cloud:
     name: Rust Clippy, Tests & UniFFI Bindings (Linux)
     runs-on: ubuntu-latest
+    env:
+      # The cache may be restored on a runner with a different CPU; don't build llama.cpp with -march=native.
+      LLAMA_SYS_NATIVE: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -47,8 +58,47 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build tiny random-weight GGUF for the llama engine tests
+        run: |
+          python3 -m pip install --quiet "numpy<3"
+          python3 tools/make_tiny_gguf.py "$RUNNER_TEMP/tiny-qwen2.gguf"
+          echo "LI_TINY_GGUF=$RUNNER_TEMP/tiny-qwen2.gguf" >> "$GITHUB_ENV"
+      - name: Fetch sherpa-onnx v2.0.1 (Linux x64, same release as the Android libraries)
+        run: |
+          mkdir -p "$RUNNER_TEMP/sherpa-dl" "$RUNNER_TEMP/sherpa"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sherpa-dl/lib.tar.bz2" \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-linux-x64-shared-lib.tar.bz2
+          echo "532c45bbd41036d83cd70606797529aa8086c2053395a58967736c727625b120  $RUNNER_TEMP/sherpa-dl/lib.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/sherpa-dl/lib.tar.bz2" -C "$RUNNER_TEMP/sherpa" --strip-components=1
+          echo "SHERPA_ONNX_LIB=$RUNNER_TEMP/sherpa/lib" >> "$GITHUB_ENV"
+      - name: Cache SenseVoice model
+        id: sensevoice-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sensevoice
+          key: sensevoice-int8-2024-07-17-7d1efa21
+      - name: Fetch SenseVoice model (int8, 2024-07-17)
+        if: steps.sensevoice-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/sv-dl" "$RUNNER_TEMP/sensevoice"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sv-dl/sv.tar.bz2" \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+          echo "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  $RUNNER_TEMP/sv-dl/sv.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/sv-dl/sv.tar.bz2" -C "$RUNNER_TEMP/sensevoice" --strip-components=1
+          rm -rf "$RUNNER_TEMP/sv-dl"
+      - name: Point the speech tests at the model
+        run: echo "SENSEVOICE_DIR=$RUNNER_TEMP/sensevoice" >> "$GITHUB_ENV"
       - name: Run Workspace Unit & Multi-Device E2E Sync Tests
         run: cargo test --workspace
+      - name: Smoke-test li-bench (translation on the tiny model, recognition on SenseVoice)
+        run: |
+          cargo run --release -p li-bench -- --model "$LI_TINY_GGUF" \
+            --threads 2 --prompt both --quiet --json "$RUNNER_TEMP/bench.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d, 'empty bench output'" "$RUNNER_TEMP/bench.json"
+          cargo run --release -p li-bench -- asr --lib-dir "$SHERPA_ONNX_LIB" --sensevoice "$SENSEVOICE_DIR" \
+            --wav android/app/src/main/assets/test_zh.wav --vad android/app/src/main/assets/silero_vad.onnx \
+            --threads 2 --json "$RUNNER_TEMP/asr.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); r=d['results']; assert r and all(x['text'] for x in r), d" "$RUNNER_TEMP/asr.json"
       - name: Verify UniFFI Swift & Kotlin Binding Generation
         run: |
           cargo build -p core-ffi
@@ -59,6 +109,36 @@ jobs:
           cargo run -p core-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/liblocal_interpreter_core.so \
             --language kotlin --out-dir target/ci-uniffi/kotlin
+
+  li-bench-android:
+    name: li-bench for Android arm64 (Rust llama engine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+      - name: Install Android NDK 27.2.12479018
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Build and stage li-bench + llama.cpp libraries
+        run: |
+          chmod +x scripts/build_li_bench_android.sh
+          ./scripts/build_li_bench_android.sh "$RUNNER_TEMP/li-bench-android"
+          file "$RUNNER_TEMP/li-bench-android/li-bench"
+      - name: Upload li-bench bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: li-bench-android-arm64
+          path: ${{ runner.temp }}/li-bench-android
+          retention-days: 30
 
   macos-app-build:
     name: macOS Apple Silicon App & DMG Release

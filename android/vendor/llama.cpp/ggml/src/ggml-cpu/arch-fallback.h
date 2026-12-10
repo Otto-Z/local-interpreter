@@ -90,6 +90,8 @@
 #elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
 // quants.c
 #define ggml_vec_dot_stq1_0_q8_K_generic ggml_vec_dot_stq1_0_q8_K
+// local-interpreter: Q2_0c has only an ARM kernel; without this x86 builds fail to link.
+#define ggml_vec_dot_q2_0c_q8_K_generic ggml_vec_dot_q2_0c_q8_K
 // repack.cpp
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4

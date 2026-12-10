@@ -1110,10 +1110,12 @@ class LlmService(private val app: App) {
      */
     @Volatile var debugVariant: String? = null
     /**
-     * 内置翻译用上一版译文当猜测做投机解码（贪心解码，结果和不用时一样，只是更快）。
-     * 仅调试包可以用 adb --ez li_spec false 关掉做对比，不保存。
+     * 内置翻译用上一版译文当猜测做投机解码（贪心解码，结果和不用时一样）。默认关：
+     * 2026-12-10 平板流体模式实测（sim_norm.wav，开讲半分钟就降频），猜中只有 36–49%，
+     * 降频后一次核对几个猜测比逐个解码贵，Q4 句末整句重翻反而慢 0.25–0.35 秒、三元持平或略慢。
+     * 仅调试包可以用 adb --ez li_spec true 打开做对比，不保存。
      */
-    @Volatile var speculative: Boolean = true
+    @Volatile var speculative: Boolean = false
     @Volatile private var translatorThreads: Int = 0
     @Volatile private var translatorUseGpu: Boolean = false
     @Volatile private var assistant: LocalLlm? = null

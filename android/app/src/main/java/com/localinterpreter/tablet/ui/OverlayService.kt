@@ -98,6 +98,8 @@ class OverlayService : Service() {
         val tgt: String,
         val isLive: Boolean,
         val isDraft: Boolean,
+        /** 流体模式（仅调试包）：译文开头这么多字已锁定，后面浅色；-1 = 不是流体行。 */
+        val stableLen: Int = -1,
     )
 
     private data class RowHolder(
@@ -892,14 +894,17 @@ class OverlayService : Service() {
                 )
             }
             if (hasPartial) {
+                val tgt = st.partialTgt.trim()
+                val lead = st.partialTgt.length - st.partialTgt.trimStart().length
                 add(
                     OverlayRow(
                         badge = "●",
                         speaker = null,
                         src = st.partialSrc.trim(),
-                        tgt = st.partialTgt.trim().ifBlank { "翻译中…" },
+                        tgt = tgt.ifBlank { "翻译中…" },
                         isLive = true,
                         isDraft = st.partialDraft || st.partialTgt.isBlank(),
+                        stableLen = if (st.fluid && tgt.isNotEmpty()) (st.partialStable - lead).coerceIn(0, tgt.length) else -1,
                     )
                 )
             }
@@ -1168,18 +1173,32 @@ class OverlayService : Service() {
             }
 
             h.tgtText.textSize = tgtSizeSp
-            h.tgtText.text = row.tgt.ifBlank { "翻译中…" }
-            h.tgtText.typeface = Typeface.create(
-                if (row.isDraft) "sans-serif" else "sans-serif-medium",
-                if (row.isDraft) Typeface.ITALIC else Typeface.NORMAL,
-            )
-            h.tgtText.setTextColor(
-                when {
-                    row.isDraft -> Color.parseColor("#9DD6C5")
-                    isActive -> Color.parseColor("#FFFFFF")
-                    else -> Color.parseColor("#E3EAF4")
+            if (row.stableLen >= 0) {
+                // 流体模式（仅调试包）：锁定的开头正常白字，后面可能还会改的尾巴半透明。
+                h.tgtText.text = android.text.SpannableString(row.tgt).apply {
+                    if (row.stableLen < length) {
+                        setSpan(
+                            android.text.style.ForegroundColorSpan(Color.parseColor("#73FFFFFF")),
+                            row.stableLen, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
                 }
-            )
+                h.tgtText.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                h.tgtText.setTextColor(Color.parseColor("#FFFFFF"))
+            } else {
+                h.tgtText.text = row.tgt.ifBlank { "翻译中…" }
+                h.tgtText.typeface = Typeface.create(
+                    if (row.isDraft) "sans-serif" else "sans-serif-medium",
+                    if (row.isDraft) Typeface.ITALIC else Typeface.NORMAL,
+                )
+                h.tgtText.setTextColor(
+                    when {
+                        row.isDraft -> Color.parseColor("#9DD6C5")
+                        isActive -> Color.parseColor("#FFFFFF")
+                        else -> Color.parseColor("#E3EAF4")
+                    }
+                )
+            }
 
             if (isSplitBilingual) {
                 h.srcPane.visibility = View.VISIBLE

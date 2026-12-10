@@ -229,3 +229,109 @@ internal class StablePrefix {
         }
     }
 }
+
+/**
+ * 流体模式的增量翻译步长：每多出几个词翻一次。默认 3 词；最近几次增量翻译变慢（降频、句子变长）时放慢到
+ * 4~5 词，少翻几次、少发热；恢复后再调回。上调和下调用不同门槛（防来回跳），两次调整至少隔 [minGapMs]。
+ * 只看实测的翻译耗时：小米平板开讲半分钟内频率上限就压到出厂的 55% 左右、一直不放，按频率上限放慢等于
+ * 全程 4 词，翻译其实跟得上时白白多等；频率上限只记进日志。纯 Kotlin，单元测试见 FluidPacerTest。
+ */
+internal class FluidPacer(
+    private val base: Int = 3,
+    private val maxStep: Int = 5,
+    private val minGapMs: Long = 6_000L,
+) {
+    @Volatile var step: Int = base
+        private set
+    /** 最近几次增量翻译耗时的指数平均（毫秒）；0 = 还没测到。 */
+    var emaMs: Double = 0.0
+        private set
+    /** CPU 频率上限 / 出厂最高频率（各簇取最小）；1 = 没被压。只记日志，不影响步长。 */
+    var capRatio: Float = 1f
+        private set
+    private var lastChangeAt = Long.MIN_VALUE / 2
+
+    /** 预计一次增量翻译要多久（毫秒）：还没测到时按 900ms 估。 */
+    val expectedMs: Long get() = if (emaMs <= 0.0) 900L else emaMs.toLong()
+
+    /** 记一次增量翻译耗时；步长变了返回「旧→新」说明，没变返回 null。 */
+    fun onTranslate(ms: Long, now: Long): String? {
+        emaMs = if (emaMs <= 0.0) ms.toDouble() else emaMs * 0.7 + ms * 0.3
+        return reevaluate(now)
+    }
+
+    /** 记一次 CPU 频率上限比例（只用于日志）。 */
+    fun onCap(ratio: Float) {
+        capRatio = ratio
+    }
+
+    private fun reevaluate(now: Long): String? {
+        val up = when {
+            emaMs >= SLOW_5_MS -> 5
+            emaMs >= SLOW_4_MS -> 4
+            else -> base
+        }
+        val down = when {
+            emaMs >= SLOW_5_MS - HYSTERESIS_MS -> 5
+            emaMs >= SLOW_4_MS - HYSTERESIS_MS -> 4
+            else -> base
+        }
+        var target = when {
+            up > step -> up
+            down < step -> down
+            else -> step
+        }
+        target = target.coerceIn(base, maxStep)
+        if (target == step || now - lastChangeAt < minGapMs) return null
+        val old = step
+        step = target
+        lastChangeAt = now
+        return "$old→$target 翻译均值=${emaMs.toLong()}ms 频率上限=${(capRatio * 100).toInt()}%"
+    }
+
+    companion object {
+        const val SLOW_4_MS = 1000.0
+        const val SLOW_5_MS = 1500.0
+        const val HYSTERESIS_MS = 200.0
+    }
+}
+
+/**
+ * 流体模式里强切/长句切分后给下一段的背景信息：只要上一段里「还没说完的那句话」。
+ * 这台平板上模型预填约 30 字/秒，背景每多一个字，下一段第一次增量翻译就多等 30ms 左右，所以要短：
+ * 从最后一个句末标点后面开始（那半句太短就再往前多带一句），拉丁文最多 [MAX_LATIN] 个字符、从词边界开始，
+ * 中日韩最多 [MAX_CJK] 个字。
+ */
+internal object FluidContextText {
+    const val MAX_LATIN = 100
+    const val MAX_CJK = 50
+    private const val MIN_TAIL = 12
+    private const val ENDS = "。！？.!?；;"
+
+    fun of(src: String): String {
+        val t = src.trim()
+        if (t.isEmpty()) return t
+        val cjk = t.count { Character.UnicodeScript.of(it.code).let { s -> s == Character.UnicodeScript.HAN || s == Character.UnicodeScript.HIRAGANA || s == Character.UnicodeScript.KATAKANA || s == Character.UnicodeScript.HANGUL } } * 3 > t.length
+        val max = if (cjk) MAX_CJK else MAX_LATIN
+        // 句末标点后面的那半句；太短就从前一个句末标点开始。末尾本身的标点不算（说明上一段刚好说完一句）。
+        val body = t.trimEnd { it in ENDS }
+        var start = sentenceStart(body, body.length)
+        if (body.length - start < MIN_TAIL && start > 0) start = sentenceStart(body, start - 1)
+        var out = t.substring(start).trim()
+        if (out.length > max) {
+            out = out.takeLast(max)
+            if (!cjk) {
+                val space = out.indexOf(' ')
+                if (space in 0..30) out = out.substring(space + 1)
+            }
+        }
+        return out.trim()
+    }
+
+    /** [end] 之前最后一个句末标点之后的位置；没有就是 0。 */
+    private fun sentenceStart(s: String, end: Int): Int {
+        var i = end - 1
+        while (i >= 0 && s[i] !in ENDS) i--
+        return i + 1
+    }
+}

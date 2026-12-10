@@ -270,6 +270,16 @@ class LiveController(private val app: App) {
      * 不持久化，App 重启后回到关闭；正式包里永远不生效。下一场同传开始时读取。
      */
     val fluidDebug = MutableStateFlow(false)
+    /**
+     * 仅调试包：流体模式第二版的改进（快切句时不发新的增量翻译、翻译变慢时放慢步长）。
+     * 关掉就是第一版的行为，用来对比；默认开。「带前文」另有开关 [fluidContext]。
+     */
+    val fluidTune = MutableStateFlow(true)
+    /**
+     * 仅调试包：强切/长句切分后的下一段带上一段半句原文当背景信息。实测（2026-12-10）弊大于利，默认关：
+     * 背景让整句重译用不上模型缓存（预填多 0.6 秒），草稿和整句译文差得更多，1.8B 模型还会把背景也翻出来。
+     */
+    val fluidContext = MutableStateFlow(false)
     /** 本场流体模式的流式识别；null = 没开。 */
     @Volatile private var fluid: FluidSession? = null
     /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
@@ -299,8 +309,15 @@ class LiveController(private val app: App) {
     }
 
     /** 一场同传里流体模式的状态。[latest]/[signal] 跨线程，其余只在流式识别线程里读写。 */
-    private inner class FluidSession(val sessionId: Long) {
+    private inner class FluidSession(val sessionId: Long, val tune: Boolean, val useContext: Boolean) {
         lateinit var asr: FluidAsr
+        /** 强切/长句切分后的下一段要带的上一段原文（先用流式原文，最终识别出来后换成 SenseVoice 的结果）。 */
+        @Volatile var context: FluidContext? = null
+        /** 马上要切句（停顿正在形成、快到 8 秒强切）：先不发新的增量翻译。null = 不会马上切。 */
+        @Volatile var cutSoon: String? = null
+        val pacer = FluidPacer(base = FLUID_STEP_WORDS)
+        /** 现在每多出几个词交一次增量翻译。 */
+        fun step(): Int = if (tune) pacer.step else FLUID_STEP_WORDS
         val signal = Channel<Unit>(Channel.CONFLATED)
         @Volatile var latest: FluidJob? = null
         var loop: kotlinx.coroutines.Job? = null
@@ -311,6 +328,7 @@ class LiveController(private val app: App) {
         /** 最近一次切句的位置（绝对样本号）：切点只往后挪。 */
         var rebasedAt = 0L
     }
+    private data class FluidContext(val epoch: Int, val provisionalId: Long?, val text: String)
     private class FluidJob(
         val epoch: Int,
         val seq: Int,
@@ -837,6 +855,33 @@ class LiveController(private val app: App) {
         fun levelAt(windowIndex: Long): Float =
             if (windowIndex < 0) 0f else levels[(windowIndex % LEVEL_HISTORY).toInt()]
 
+        /**
+         * 流体模式：是不是马上要切句了（切了以后正在算的增量翻译要作废）？返回原因，不会马上切返回 null。
+         * - 本句长度加上一次增量翻译的时间会过 8 秒强切线；
+         * - 电平已经连续低了几个窗口：VAD 400ms 停顿切句、长句切分 128~192ms 停顿切都快到了
+         *   （VAD 的「在说话」要等停顿够长、这句切出来才变 false，不能拿它判断）。
+         * 「安静」的算法和长句切分一样：低于最近 2 秒说话音量中位数的 35%，或接近底噪。
+         */
+        fun fluidCutSoon(fs: FluidSession): String? {
+            if (uttStart < 0) return null
+            val pieceStart = max(uttStart, committedUpTo)
+            val len = fed() - pieceStart
+            if (len + fs.pacer.expectedMs * 16 >= SPLIT_HARD_SAMPLES) return "快到强切"
+            val last = windowCount - 1
+            val firstWindow = pieceStart / window + 1
+            if (last - firstWindow < 15) return null
+            val recent = (max(last - 62, firstWindow)..last).map { levelAt(it) }.sorted()
+            val quiet = max(recent[recent.size / 2] * 0.35f, noiseFloor * 1.3f)
+            var run = 0
+            while (run < 20 && last - run >= firstWindow && levelAt(last - run) < quiet) run++
+            val need = when {
+                len >= SPLIT_RELAX_SAMPLES -> PAUSE_RELAXED_WINDOWS - 1
+                len >= SPLIT_SOFT_SAMPLES -> PAUSE_MIN_WINDOWS - 2
+                else -> FLUID_HOLD_QUIET_WINDOWS
+            }
+            return if (run >= max(2, need)) "停顿" else null
+        }
+
         fun clearCurrent() {
             current.clear()
             speechWindowsInBuf = 0
@@ -869,11 +914,6 @@ class LiveController(private val app: App) {
                 context = ring.copy(splitCutAt - SPLIT_CONTEXT_SAMPLES, splitCutAt)
             }
             splitCutAt = -1L
-            // 流体模式：切走的这段之后重新开始流式识别，屏幕上的流式原文只剩还没切走的话。
-            if (fluidSession != null && endSample > fluidSession.rebasedAt) {
-                fluidSession.rebasedAt = endSample
-                fluidSession.asr.rebase(endSample, ring.copy(endSample, fed()))
-            }
             val provisionalId = if (fallback.isNotBlank()) {
                 val pid = nextTempId.decrementAndGet()
                 _state.update { st ->
@@ -896,6 +936,17 @@ class LiveController(private val app: App) {
                 }
                 pid
             } else null
+            // 流体模式：切走的这段之后重新开始流式识别，屏幕上的流式原文只剩还没切走的话。放在上面把流式
+            // 原文/译文挪进临时行之后，免得流式线程先把它们清掉。
+            if (fluidSession != null && endSample > fluidSession.rebasedAt) {
+                fluidSession.rebasedAt = endSample
+                val epoch = fluidSession.asr.rebase(endSample, ring.copy(endSample, fed()))
+                // 话还没说完就切（长句切分/强制切分）：下一段从半句开始，增量翻译带上这一段原文当背景。
+                val split = reason == "长句切分" || reason == "强制切分"
+                fluidSession.context = if (fluidSession.useContext && split && fallback.isNotBlank()) {
+                    FluidContext(epoch, provisionalId, fluidContextText(fallback))
+                } else null
+            }
             finalPending.incrementAndGet()
             refreshPendingQueue()
             AppLog.d(
@@ -1280,6 +1331,7 @@ class LiveController(private val app: App) {
                             }
                         }
 
+                        if (fluidSession != null && fluidSession.tune) fluidSession.cutSoon = fluidCutSoon(fluidSession)
                         val emitted = drainSegments()
                         if (emitted > 0) {
                             clearCurrent()
@@ -1819,6 +1871,13 @@ class LiveController(private val app: App) {
             lowConfidence = low, audioPath = null,
         )
         AppLog.d("Live", if (saved) "字幕入库 id=$id t0=${"%.2f".format(job.t0)}" else "字幕仅显示未入库 id=$id")
+        // 流体模式：下一段的背景信息换成这一段的最终原文（比切句那一刻的流式原文准，也不含切点之后的词）。
+        fluid?.let { fs ->
+            val c = fs.context
+            if (c != null && c.provisionalId != null && c.provisionalId == job.provisionalId && text.isNotBlank()) {
+                fs.context = c.copy(text = fluidContextText(text))
+            }
+        }
         _state.update {
             if (it.sessionId != job.sessionId) it
             else {
@@ -1913,6 +1972,10 @@ class LiveController(private val app: App) {
         val sb = StringBuilder()
         var firstAt = 0L
         var lastUiPushAt = 0L
+        // 流体模式：记下这一行原来的草稿译文（增量翻译的结果），整句译文出来后和它对照，统计「怪草稿」。
+        val fluidDraft = if (fluid != null && !backfill) {
+            _state.value.segments.firstOrNull { it.id == job.segmentId }?.takeIf { it.draftTgt }?.tgt
+        } else null
         finalTranslating = true
         val translationStartedAt = SystemClock.elapsedRealtime()
         val queuedMs = translationStartedAt - job.finalizedAt
@@ -1993,6 +2056,9 @@ class LiveController(private val app: App) {
                     "译文完成$tag seg=${job.segmentId} 说完→完成=${if (job.audioEndAt > 0L) now - job.audioEndAt else -1}ms " +
                         "翻译用时=${now - translationStartedAt}ms 原文${job.text.length}字 译文${finalText.length}字",
                 )
+            }
+            if (fluidDraft != null) {
+                AppLog.d("Fluid", "草稿对照 seg=${job.segmentId} 草稿=${fluidDraft.replace('\n', ' ')} ‖ 终稿=${finalText.replace('\n', ' ')}")
             }
             if (job.vadEndWallMs > 0L) {
                 AppLog.d(
@@ -3206,7 +3272,7 @@ class LiveController(private val app: App) {
 
     /** 加载流式识别模型、起增量翻译协程。模型不在就记一行日志、本场照常走原来的流程。 */
     private fun startFluid(sessionId: Long): FluidSession? {
-        val fs = FluidSession(sessionId)
+        val fs = FluidSession(sessionId, fluidTune.value, fluidContext.value)
         val model = fluidModel() ?: run {
             val dir = FluidAsr.modelDir(app.getExternalFilesDir(null))
             _state.update { if (it.sessionId == sessionId) it.copy(error = "流体模式：流式识别模型没放好（$dir），本场按原流程") else it }
@@ -3217,7 +3283,7 @@ class LiveController(private val app: App) {
         fs.loop = scope.launch(Dispatchers.Default) { fluidTranslateLoop(fs) }
         fluid = fs
         _state.update { if (it.sessionId == sessionId) it.copy(fluid = true) else it }
-        AppLog.d("Fluid", "流体模式开启 session=$sessionId 每${FLUID_STEP_WORDS}词增量翻译")
+        AppLog.d("Fluid", "流体模式开启 session=$sessionId 每${FLUID_STEP_WORDS}词增量翻译 第二版改进=${fs.tune} 带前文=${fs.useContext}")
         return fs
     }
 
@@ -3251,7 +3317,7 @@ class LiveController(private val app: App) {
         }
         val clauseEnd = p.text.last() in "，。！？,.!?；;"
         if (p.words >= FLUID_MIN_WORDS &&
-            (p.words >= fs.triggeredWords + FLUID_STEP_WORDS || (clauseEnd && p.words > fs.triggeredWords))
+            (p.words >= fs.triggeredWords + fs.step() || (clauseEnd && p.words > fs.triggeredWords))
         ) {
             fs.triggeredWords = p.words
             fs.latest = FluidJob(p.epoch, ++fs.seq, p.text, p.words, p.lastWordAt, SystemClock.elapsedRealtime())
@@ -3267,9 +3333,32 @@ class LiveController(private val app: App) {
         val prefix = StablePrefix()
         var prefixEpoch = -1
         var doneSeq = 0
+        var capCheckedAt = 0L
+        var epochBackground: String? = null
+        val finalBusy = { finalPending.get() > 0 || translateQueue.inFlightKind() != null || translateQueue.pending() > 0 }
         for (signal in fs.signal) {
-            while (finalPending.get() > 0 || translateQueue.inFlightKind() != null || translateQueue.pending() > 0) {
-                delay(25)
+            while (finalBusy()) delay(25)
+            // 第二版：马上要切句时先不发（发了多半在切句时作废），等停顿过去（接着说）或者切完再看。
+            val holdReason = if (fs.tune) fs.cutSoon else null
+            if (holdReason != null) {
+                val heldEpoch = fs.asr.currentEpoch()
+                val heldAt = SystemClock.elapsedRealtime()
+                while (fs.cutSoon != null && fs.asr.currentEpoch() == heldEpoch &&
+                    SystemClock.elapsedRealtime() - heldAt < FLUID_MAX_HOLD_MS
+                ) {
+                    delay(20)
+                }
+                val heldMs = SystemClock.elapsedRealtime() - heldAt
+                if (fs.asr.currentEpoch() != heldEpoch) {
+                    AppLog.d("Fluid", "增量翻译让路切句 原因=$holdReason 等了${heldMs}ms，这一次不用算了")
+                    continue
+                }
+                AppLog.d("Fluid", "增量翻译等切句 原因=$holdReason 等了${heldMs}ms 没切，接着翻")
+                while (finalBusy()) delay(25)
+            }
+            if (fs.tune && SystemClock.elapsedRealtime() - capCheckedAt >= 2_000L) {
+                capCheckedAt = SystemClock.elapsedRealtime()
+                DeviceThermal.cpuCapRatio()?.let { fs.pacer.onCap(it) }
             }
             val job = fs.latest ?: continue
             if (job.seq == doneSeq) continue
@@ -3277,13 +3366,18 @@ class LiveController(private val app: App) {
             val st0 = _state.value
             if (st0.sessionId != fs.sessionId || !st0.running) continue
             if (app.settings.value.llmMode == SettingsData.MODE_API) continue
-            if (job.epoch != prefixEpoch) {
+            val firstInEpoch = job.epoch != prefixEpoch
+            if (firstInEpoch) {
                 prefix.reset()
                 prefixEpoch = job.epoch
+                // 背景信息在这一段第一次增量翻译时定下来，后面不再换：换了提示词开头就变了，模型缓存用不上，
+                // 这台平板上预填只有约 30 字/秒，整段重新预填要多等一秒多。
+                epochBackground = if (fs.useContext) fs.context?.takeIf { it.epoch == job.epoch }?.text else null
             }
-            val skipped = if (doneSeq > 0 && job.epoch == prefixEpoch) job.seq - doneSeq - 1 else 0
+            val skipped = if (doneSeq > 0 && !firstInEpoch) job.seq - doneSeq - 1 else 0
             doneSeq = job.seq
             val stable = prefix.stable
+            val background = epochBackground
             val lang = if (sourceLangPref != "auto") sourceLangPref else guessLanguage(job.text)
             val started = SystemClock.elapsedRealtime()
             var firstAt = 0L
@@ -3301,6 +3395,7 @@ class LiveController(private val app: App) {
                     temperature = 0.0f,
                     allowEmpty = true,
                     assistantPrefix = stable,
+                    background = background,
                 ) { piece ->
                     if (stale()) {
                         if (!finalTranslating) app.llm.cancelTranslation()
@@ -3346,10 +3441,14 @@ class LiveController(private val app: App) {
                 "增量译文 e=${job.epoch} #${job.seq} 词=${job.words} 跳过=$skipped 说出→译文上屏=${(nowAt - job.lastWordAt) / 16}ms " +
                     "等待=${started - job.createdAt}ms 翻译=${done - started}ms 首字=${if (firstAt > 0) firstAt - started else -1}ms " +
                     "锁定=${stable.length}→${newStable.length}字 尾=${display.length - stable.length}字 " +
-                    "译=${display.takeLast(20)}",
+                    "步长=${fs.step()} 背景=${background?.length ?: 0}字 译=${display.takeLast(20)}",
             )
+            // 每段第一次增量翻译要从头预填（模型缓存里是上一句的整句重译），比后面几次慢得多，不算进均值。
+            if (fs.tune && !firstInEpoch) fs.pacer.onTranslate(done - started, done)?.let { AppLog.d("Fluid", "增量步长 $it") }
         }
     }
+
+    private fun fluidContextText(src: String): String = FluidContextText.of(src)
 
     /** 锁定的开头 + 新算出来的尾巴；两边都是拉丁字母/数字时中间补一个空格（锁定部分末尾的空格被去掉了）。 */
     private fun fluidJoin(stable: String, tail: String): String {
@@ -3494,6 +3593,10 @@ class LiveController(private val app: App) {
         /** 增量翻译只算尾巴，给够一整句的余量即可。 */
         private const val FLUID_MAX_TOKENS = 96
         private const val FLUID_ASR_THREADS = 1
+        /** 句子不到 5 秒时，电平连续低这么多个窗口（160ms）就算停顿正在形成，先不发新的增量翻译。 */
+        private const val FLUID_HOLD_QUIET_WINDOWS = 5
+        /** 等切句最多等这么久，没切就照常翻。 */
+        private const val FLUID_MAX_HOLD_MS = 1_500L
         /** 实时句「说完→译文首字」超过这么久就算翻译落后，暂停预览和草稿。 */
         private const val LAG_FIRST_TOKEN_MS = 3_000L
         /** 跳过的句子在补上之前显示的轻提示；合并翻译时前面几句的提示（译文在下一句）。 */

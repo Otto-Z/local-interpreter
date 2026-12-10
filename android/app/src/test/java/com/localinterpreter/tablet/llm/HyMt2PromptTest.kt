@@ -48,6 +48,23 @@ class HyMt2PromptTest {
     }
 
     @Test
+    fun backgroundTemplate() {
+        assertEquals(
+            "【背景信息】\nSo the price goes up\n\n请结合背景信息将以下文本翻译为中文。\n\n【待翻译文本】\nand the quantity falls",
+            HyMt2Prompt.translationWithBackground(" and the quantity falls ", "en", "zh", " So the price goes up "),
+        )
+        assertEquals(
+            "[Background Information]\nBonjour\n\nPlease translate the following text into German, " +
+                "taking the provided background information into consideration.\n\n[Source Text]\nmerci",
+            HyMt2Prompt.translationWithBackground("merci", "fr", "de", "Bonjour"),
+        )
+        assertEquals(
+            "参考下面的翻译：\nprice ceiling 翻译成 价格上限\n\n【背景信息】\nA\n\n请结合背景信息将以下文本翻译为中文。\n\n【待翻译文本】\nB",
+            HyMt2Prompt.translationWithBackground("B", "en", "zh", "A", listOf("price ceiling" to "价格上限")),
+        )
+    }
+
+    @Test
     fun languageNames() {
         assertEquals("繁体中文", HyMt2Prompt.languageZh("zh-TW"))
         assertEquals("日语", HyMt2Prompt.languageZh("ja"))

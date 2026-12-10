@@ -87,6 +87,20 @@ internal object DeviceThermal {
         }
     }
 
+    /**
+     * 各 CPU 簇「当前频率上限 / 出厂最高频率」里最小的那个（读不到的簇跳过）；全都读不到返回 null。
+     * 小米温控降频时这个值从约 0.9~1 掉到 0.5~0.6，而系统温控状态一直是 0。
+     */
+    fun cpuCapRatio(): Float? = runCatching {
+        File("/sys/devices/system/cpu/cpufreq").listFiles { f -> f.name.startsWith("policy") }
+            ?.mapNotNull { p ->
+                val cap = readSys(p, "scaling_max_freq")?.toLongOrNull() ?: return@mapNotNull null
+                val top = readSys(p, "cpuinfo_max_freq")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+                cap.toFloat() / top
+            }
+            ?.minOrNull()
+    }.getOrNull()
+
     private fun readSys(dir: File, name: String): String? =
         runCatching { File(dir, name).readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
 

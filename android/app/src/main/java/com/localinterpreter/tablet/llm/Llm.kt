@@ -262,6 +262,51 @@ object HyMt2Prompt {
     }
 
     /**
+     * 带背景信息的翻译（README「结构化数据 2」写法）：流体模式里长句被强切后，下一段从半句开始，
+     * 把上一段原文当背景信息给模型，只翻【待翻译文本】。有术语时术语放在最前面，写法同 [translation]。
+     */
+    fun translationWithBackground(
+        sourceText: String,
+        srcLang: String,
+        targetLang: String,
+        background: String,
+        terms: List<Pair<String, String>> = emptyList(),
+    ): String {
+        val chinese = isChinese(srcLang) || isChinese(targetLang)
+        val seen = HashSet<String>()
+        val usable = terms
+            .filter { it.first.trim().isNotEmpty() && it.second.trim().isNotEmpty() }
+            .filter { seen.add(it.first.trim()) }
+        val out = StringBuilder()
+        if (chinese) {
+            if (usable.isNotEmpty()) {
+                out.append("参考下面的翻译：\n")
+                for ((source, target) in usable) {
+                    out.append(source.trim()).append(" 翻译成 ").append(target.trim()).append('\n')
+                }
+                out.append('\n')
+            }
+            out.append("【背景信息】\n").append(background.trim()).append("\n\n")
+            out.append("请结合背景信息将以下文本翻译为").append(languageZh(targetLang)).append("。\n\n")
+            out.append("【待翻译文本】\n")
+        } else {
+            if (usable.isNotEmpty()) {
+                out.append("Reference the following translations:\n")
+                for ((source, target) in usable) {
+                    out.append(source.trim()).append(" translates to ").append(target.trim()).append('\n')
+                }
+                out.append('\n')
+            }
+            out.append("[Background Information]\n").append(background.trim()).append("\n\n")
+            out.append("Please translate the following text into ").append(languageEn(targetLang))
+                .append(", taking the provided background information into consideration.\n\n")
+            out.append("[Source Text]\n")
+        }
+        out.append(sourceText.trim())
+        return out.toString()
+    }
+
+    /**
      * 从课程术语表（[com.localinterpreter.tablet.data.Database.glossaryPrompt] 的「术语→译名；术语→译名」）
      * 里挑出这句原文里出现的条目。术语表是按课程语言写的，反方向翻译时（原文里出现的是译名）把这一对倒过来。
      */
@@ -1470,6 +1515,8 @@ class LlmService(private val app: App) {
         context: String = "",
         /** 只用于内置模型：强制译文以它开头（流体模式的增量翻译），返回值不含它。 */
         assistantPrefix: String? = null,
+        /** 只用于内置模型：背景信息（流体模式里上一段原文），用 Hy-MT2 的「背景信息」写法。 */
+        background: String? = null,
         onToken: ((String) -> Unit)? = null,
     ): String {
         if (text.isBlank()) return ""
@@ -1503,7 +1550,12 @@ class LlmService(private val app: App) {
             // 固定的「将以下文本翻译为…：\n\n」前缀每句都一样，始终命中 KV 前缀缓存。
             system = ""
             val src = srcLang.takeIf { it.isNotBlank() && it != "auto" } ?: Langs.guessLanguage(text)
-            userPrompt = HyMt2Prompt.translation(text, src, tgt, HyMt2Prompt.termsFor(text, glossary))
+            val terms = HyMt2Prompt.termsFor(text, glossary)
+            userPrompt = if (background.isNullOrBlank()) {
+                HyMt2Prompt.translation(text, src, tgt, terms)
+            } else {
+                HyMt2Prompt.translationWithBackground(text, src, tgt, background, terms)
+            }
         }
         val filter = ThinkStreamFilter()
         val stream: ((String) -> Unit)? = if (onToken == null) null else { piece ->

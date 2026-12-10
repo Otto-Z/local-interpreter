@@ -123,6 +123,22 @@ class MainActivity : ComponentActivity() {
             (application as App).live.fluidDebug.value = on
             com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流体模式=$on")
         }
+        // 仅可调试安装包：--ez li_fluid_tune false 关掉第二版改进，回到第一版行为做对比（默认开）。
+        if (intent?.hasExtra("li_fluid_tune") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid_tune", true)
+            (application as App).live.fluidTune.value = on
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 第二版改进=$on")
+        }
+        // 仅可调试安装包：--ez li_fluid_ctx true 打开「强切后带上一段原文」（默认关，见 LiveController.fluidContext）。
+        if (intent?.hasExtra("li_fluid_ctx") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid_ctx", false)
+            (application as App).live.fluidContext.value = on
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 带前文=$on")
+        }
         intent?.getStringExtra("li_sim")?.let { name ->
             // 仅可调试安装包：用 WAV 模拟麦克风跑一场同传（见 DevBench.startSimulatedLive）。
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

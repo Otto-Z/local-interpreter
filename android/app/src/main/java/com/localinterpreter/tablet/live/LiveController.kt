@@ -1920,6 +1920,13 @@ class LiveController(private val app: App) {
                 runCatching {
                     withContext(Dispatchers.IO) { app.db.updateSegmentTranslation(job.segmentId, finalText) }
                 }.onFailure { AppLog.e("Live", "保存译文失败", it) }
+                // 合并翻译时前面几句的译文在本句里：库里也写上提示，课后「补译」不会把它们再单独翻一遍。
+                job.mergedIds.forEach { sid ->
+                    updateSegment(sid) { it.copy(tgt = TGT_MERGED, draftTgt = false) }
+                    runCatching {
+                        withContext(Dispatchers.IO) { app.db.updateSegmentTranslation(sid, TGT_MERGED) }
+                    }.onFailure { AppLog.e("Live", "保存合并提示失败", it) }
+                }
                 if (backfill) {
                     backfillDone.incrementAndGet()
                     AppLog.d("Live", "补译完成 seg=${job.segmentId} 还剩=${translateQueue.backfillCount() - 1}")
@@ -2866,9 +2873,13 @@ class LiveController(private val app: App) {
         if (st.running || st.starting || translateQueue.pending() > 0) return
         val sid = st.sessionId ?: return
         val missing = st.segments.filter {
-            it.id > 0 && (it.tgt.isBlank() || it.tgt.startsWith("（翻译失败") || it.tgt.startsWith("（未翻译"))
+            it.id > 0 && (it.tgt.isBlank() || it.tgt.startsWith("（翻译失败") || it.tgt.startsWith("（未翻译") ||
+                it.tgt == TGT_BACKFILL)
         }
         if (missing.isEmpty()) return
+        // 还在后台补译队列里的同一句交给这次手动补译，别翻两遍。
+        val missingIds = missing.map { it.id }.toSet()
+        translateQueue.removeBackfill { it.sessionId == sid && it.segmentId in missingIds }
         val config = app.settings.value
         val target = config.targetLang.ifBlank { targetLangPref }
         missing.forEach { seg ->

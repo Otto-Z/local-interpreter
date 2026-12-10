@@ -2193,7 +2193,8 @@ private fun SetupModelRow(kind: ModelKind, app: App, p: DownloadProgress?, setti
 }
 
 private fun LiveSegment.needsTranslate(): Boolean =
-    tgt.isBlank() || tgt.startsWith("（翻译失败") || tgt.startsWith("（未翻译")
+    tgt.isBlank() || tgt.startsWith("（翻译失败") || tgt.startsWith("（未翻译") ||
+        tgt == com.localinterpreter.tablet.live.LiveController.TGT_BACKFILL
 
 private fun formatSeconds(t: Double): String {
     val s = t.toLong().coerceAtLeast(0)

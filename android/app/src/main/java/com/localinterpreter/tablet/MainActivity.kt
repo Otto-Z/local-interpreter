@@ -165,6 +165,18 @@ class MainActivity : ComponentActivity() {
             (application as App).live.fluidAsrThreads.value = n
             com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流式识别线程=$n")
         }
+        // 仅可调试安装包：--ez li_fluid_rust true 流体模式整条走 Rust 核心（包里要带 Rust 核心；不保存，下一场同传生效）。
+        if (intent?.hasExtra("li_fluid_rust") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid_rust", false)
+            (application as App).live.fluidRust.value = on
+            com.localinterpreter.tablet.util.AppLog.d(
+                "Fluid",
+                "调试开关 流体模式走 Rust 核心=$on" +
+                    if (com.localinterpreter.tablet.live.RustFluid.engine == null) "（这个包没带 Rust 核心）" else "",
+            )
+        }
         intent?.getStringExtra("li_sim")?.let { name ->
             // 仅可调试安装包：用 WAV 模拟麦克风跑一场同传（见 DevBench.startSimulatedLive）。
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

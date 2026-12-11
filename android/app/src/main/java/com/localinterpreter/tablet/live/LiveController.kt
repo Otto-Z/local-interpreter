@@ -283,6 +283,12 @@ class LiveController(private val app: App) {
      * 背景让整句重译用不上模型缓存（预填多 0.6 秒），草稿和整句译文差得更多，1.8B 模型还会把背景也翻出来。
      */
     val fluidContext = MutableStateFlow(false)
+    /**
+     * 仅调试包：流体模式整条流程改走 Rust 核心（--ez li_fluid_rust true，见 [RustFluid]），用来和上面这套 Kotlin 流程对比。
+     * 包里要带 Rust 核心（编调试包时给 -PrustCore）；不保存，下一场同传生效。打开时就在后台加载 Rust 那边的模型。
+     */
+    val fluidRust = MutableStateFlow(false)
+    private val rustLoadLock = Any()
     /** 本场流体模式的流式识别；null = 没开。 */
     @Volatile private var fluid: FluidSession? = null
     /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
@@ -307,6 +313,9 @@ class LiveController(private val app: App) {
     init {
         if (debugBuild) {
             fluidDebug.value = debugPrefs.getBoolean(PREF_FLUID, true)
+            scope.launch(Dispatchers.IO) {
+                fluidRust.collect { on -> if (on) rustEngine() }
+            }
             scope.launch(Dispatchers.IO) {
                 fluidDebug.collect { on ->
                     debugPrefs.edit().putBoolean(PREF_FLUID, on).apply()
@@ -851,7 +860,11 @@ class LiveController(private val app: App) {
         var splitCutAt = -1L
         bufferEpoch++
         // 仅调试包：流体模式。流式识别和增量翻译都挂在这场上，场次结束时在 finally 里释放。
-        val fluidSession = if (debugBuild && fluidDebug.value && !fileMode) startFluid(sessionId) else null
+        // 仅调试包：流体模式整条走 Rust 核心（--ez li_fluid_rust true）；包里没带 Rust 核心或加载失败就退回上面这套。
+        val rustLive = if (debugBuild && fluidDebug.value && fluidRust.value && !fileMode) {
+            startRustFluid(sessionId, calibrated.takeIf { it in 0.0005f..0.03f }) { pausedTotalMs / 1000.0 }
+        } else null
+        val fluidSession = if (rustLive == null && debugBuild && fluidDebug.value && !fileMode) startFluid(sessionId) else null
 
         fun fed(): Long = windowCount * window
 
@@ -1248,6 +1261,7 @@ class LiveController(private val app: App) {
                 if (_state.value.paused) {
                     if (!wasPaused) {
                         wasPaused = true
+                        rustLive?.pause()
                         // 不要在会话中途 flush VAD：部分 sherpa 版本 flush 后不再分句。
                         val emitted = drainSegments(flushCarry = true)
                         if (emitted == 0) commitCurrent("暂停兜底")
@@ -1267,6 +1281,12 @@ class LiveController(private val app: App) {
                     pausedAtWall = 0
                 }
                 wasPaused = false
+                if (rustLive != null) {
+                    // 整条流程在 Rust 里：这里只把音频交过去，App 自己的 VAD、预览、识别和翻译都不跑。
+                    rustLive.push(frames)
+                    fedSamples += frames.size
+                    continue
+                }
                 var offset = 0
                 while (offset < frames.size) {
                     val n = minOf(window - filled, frames.size - offset)
@@ -1452,6 +1472,7 @@ class LiveController(private val app: App) {
             val emitted = drainSegments(flushCarry = true)
             if (emitted == 0) commitCurrent("结束兜底")
         } finally {
+            rustLive?.let { rl -> withContext(NonCancellable) { rl.finish() } }
             runCatching { segmenter.release() }
             fluidSession?.let { fs ->
                 fs.loop?.cancel()
@@ -3289,6 +3310,304 @@ class LiveController(private val app: App) {
 
     private fun guessLanguage(text: String): String =
         com.localinterpreter.tablet.llm.Langs.guessLanguage(text)
+
+    // ───────────────────────── 流体模式走 Rust 核心（仅调试包） ─────────────────────────
+
+    /** 加载（或沿用）Rust 核心的模型。null = 包里没带 Rust 核心或加载失败（原因写进日志）。 */
+    private fun rustEngine(): RustFluidEngine? = synchronized(rustLoadLock) {
+        val engine = RustFluid.engine ?: run {
+            AppLog.e("RustFluid", "这个包没带 Rust 核心（编调试包时加 -PrustCore=<li-bench-android 目录>）")
+            return null
+        }
+        val s = app.settings.value
+        val variant = app.llm.debugVariant ?: s.modelVariant
+        val config = RustFluidConfig(
+            libDir = app.applicationInfo.nativeLibraryDir,
+            streamingAsrDir = FluidAsr.modelDir(app.getExternalFilesDir(null)).absolutePath,
+            streamingAsrThreads = fluidAsrThreads.value,
+            vadModel = app.models.sileroVad.absolutePath,
+            pauseMs = s.pauseMs,
+            senseVoiceModel = app.models.senseVoiceModel().absolutePath,
+            senseVoiceTokens = app.models.senseVoiceTokens().absolutePath,
+            senseVoiceThreads = s.asrThreads,
+            translatorModel = app.models.translatorModel(variant).absolutePath,
+            translatorThreads = s.llmThreads,
+        )
+        val started = SystemClock.elapsedRealtime()
+        try {
+            val backend = engine.load(config)
+            AppLog.d(
+                "RustFluid",
+                "Rust 核心模型就绪 用时=${SystemClock.elapsedRealtime() - started}ms 翻译模型=$variant " +
+                    "翻译线程=${s.llmThreads} 识别线程=${s.asrThreads} 流式识别线程=${fluidAsrThreads.value} 计算设备=$backend",
+            )
+            engine
+        } catch (t: Throwable) {
+            AppLog.e("RustFluid", "Rust 核心加载失败", t)
+            null
+        }
+    }
+
+    /** 开一场走 Rust 核心的流体模式。null = 用不了（界面上提示），本场退回 App 自己的流体模式。 */
+    private fun startRustFluid(sessionId: Long, noiseFloor: Float?, timeOffset: () -> Double): RustLive? {
+        val engine = rustEngine() ?: run {
+            _state.update {
+                if (it.sessionId == sessionId) it.copy(error = "流体模式（Rust）：包里没带 Rust 核心或模型加载失败，本场按 App 自己的流程") else it
+            }
+            return null
+        }
+        val rl = RustLive(sessionId, timeOffset)
+        try {
+            rl.session = engine.start(
+                RustFluidOptions(
+                    sourceLang = sourceLangPref.takeIf { it != "auto" },
+                    targetLang = targetLangPref.takeIf { it != "auto" },
+                    terms = RustFluid.parseGlossary(glossaryText),
+                    noiseFloor = noiseFloor,
+                    tune = fluidTune.value,
+                    guess = app.llm.speculative,
+                ),
+                rl,
+            )
+        } catch (t: Throwable) {
+            AppLog.e("RustFluid", "Rust 流体会话启动失败", t)
+            rl.cancel()
+            return null
+        }
+        _state.update { if (it.sessionId == sessionId) it.copy(fluid = true) else it }
+        AppLog.d(
+            "RustFluid",
+            "流体模式走 Rust 核心 session=$sessionId 第二版改进=${fluidTune.value} 投机解码=${app.llm.speculative} " +
+                "术语=${RustFluid.parseGlossary(glossaryText).size}条 底噪=${noiseFloor ?: "未校准"}",
+        )
+        return rl
+    }
+
+    /**
+     * 一场走 Rust 核心的流体模式。Rust 的线程把事件交进 [events]，一个协程按顺序处理（更新界面、写库），
+     * 所以每句「临时行 → 入库 → 整句译文」不会乱序。日志的写法和 App 自己的流体模式一样，方便对比：
+     * 「说出→原文/译文上屏」「说完→上屏/完成」都按采集到的最新样本算（含没处理的积压）。
+     */
+    private inner class RustLive(val sessionId: Long, private val timeOffset: () -> Double) : RustFluidEvents {
+        lateinit var session: RustFluidSession
+        private val events = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+        private val consumer = scope.launch(Dispatchers.Default) {
+            for (e in events) {
+                try {
+                    e()
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    AppLog.e("RustFluid", "处理事件失败", t)
+                }
+            }
+        }
+        /** 推进 Rust 的样本里不是采集来的那部分（暂停时补的静音）。 */
+        private val injected = java.util.concurrent.atomic.AtomicLong(0)
+        /** 音频协程里用：上次更新电平的时刻。 */
+        private var levelAt = 0L
+
+        // 以下只在 consumer 协程里读写。
+        /** 屏幕上流式原文属于第几句。 */
+        private var shown = -1L
+        /** 已经切走（或当杂音丢掉）的最后一句。 */
+        private var endedUpTo = -1L
+        private var loggedWords = 0
+        /** 句号 → 字幕行 id（临时行是负数，入库后换成库里的 id）。 */
+        private val rows = HashMap<Long, Long>()
+        private val spans = HashMap<Long, Pair<Double, Double>>()
+        private val ends = HashMap<Long, Long>()
+        private val done = HashSet<Long>()
+
+        /** 采集到的最新样本，换成 Rust 的样本坐标（Rust 从第一个推进去的样本数起）。 */
+        private fun nowAt(): Long = capturedSamples.get() - notFedSamples.get() + injected.get()
+        private fun since(sample: Long): Long = (nowAt() - sample).coerceAtLeast(0L) / 16
+
+        fun push(frames: FloatArray) {
+            session.push(frames)
+            val now = SystemClock.elapsedRealtime()
+            if (now - levelAt >= 250L) {
+                levelAt = now
+                val level = rms(frames)
+                _state.update {
+                    if (it.sessionId == sessionId) it.copy(audioLevel = level, speaking = it.partialSrc.isNotEmpty()) else it
+                }
+            }
+        }
+
+        /** 暂停：补 1 秒静音，让 Rust 那边把说到一半的这句切出来。 */
+        fun pause() {
+            injected.addAndGet(16_000)
+            session.push(FloatArray(16_000))
+        }
+
+        /** 输入结束：等 Rust 翻完最后一句、事件都处理完。 */
+        suspend fun finish() {
+            val line = withContext(Dispatchers.IO) {
+                runCatching { session.finish() }.getOrElse { "收尾失败：${it.message}" }
+            }
+            events.close()
+            consumer.join()
+            val open = rows.count { (s, id) -> id < 0 || s !in done }
+            AppLog.d("RustFluid", "结束 $line 没等到句末结果的句子=$open")
+        }
+
+        fun cancel() {
+            events.close()
+            consumer.cancel()
+        }
+
+        override fun onSource(sentence: Long, text: String, words: Int, lastWordSample: Long) {
+            events.trySend { source(sentence, text, words, lastWordSample) }
+        }
+
+        override fun onDraft(sentence: Long, seq: Long, text: String, stableChars: Int, lastWordSample: Long, detail: String) {
+            events.trySend { draft(sentence, seq, text, stableChars, lastWordSample, detail) }
+        }
+
+        override fun onSentenceEnd(sentence: Long, startSample: Long, endSample: Long, reason: String) {
+            events.trySend { sentenceEnd(sentence, startSample, endSample, reason) }
+        }
+
+        override fun onSourceDropped(sentence: Long) {
+            events.trySend {
+                endedUpTo = max(endedUpTo, sentence)
+                if (shown == sentence) clearPartial()
+                AppLog.d("RustFluid", "流式原文是杂音，丢掉 s=$sentence")
+            }
+        }
+
+        override fun onFinalSource(sentence: Long, text: String) {
+            events.trySend { finalSource(sentence, text) }
+        }
+
+        override fun onFinal(sentence: Long, text: String, speechEndSample: Long, detail: String) {
+            events.trySend { finalTranslation(sentence, text, speechEndSample, detail) }
+        }
+
+        override fun onLog(line: String) {
+            events.trySend { AppLog.d("RustFluid", line) }
+        }
+
+        private fun clearPartial() {
+            _state.update {
+                if (it.sessionId == sessionId) it.copy(partialSrc = "", partialTgt = "", partialDraft = false, partialStable = 0) else it
+            }
+        }
+
+        private fun source(s: Long, text: String, words: Int, lastWord: Long) {
+            if (s <= endedUpTo) return
+            val st = _state.value
+            if (st.sessionId != sessionId || !st.running || st.paused) return
+            val fresh = s != shown
+            if (fresh) {
+                shown = s
+                loggedWords = 0
+            }
+            _state.update {
+                if (it.sessionId != sessionId) it
+                else if (fresh || text.isEmpty()) it.copy(partialSrc = text, partialTgt = "", partialDraft = false, partialStable = 0)
+                else it.copy(partialSrc = text)
+            }
+            if (words > loggedWords) {
+                loggedWords = words
+                AppLog.d("RustFluid", "流式原文 s=$s 词=$words 说出→原文上屏=${since(lastWord)}ms 尾=${text.takeLast(16)}")
+            }
+        }
+
+        private fun draft(s: Long, seq: Long, text: String, stable: Int, lastWord: Long, detail: String) {
+            val shownMs = since(lastWord)
+            if (s > endedUpTo && s == shown) {
+                _state.update {
+                    if (it.sessionId != sessionId || !it.running) it
+                    else it.copy(partialTgt = text, partialStable = stable.coerceIn(0, text.length), partialDraft = true)
+                }
+            } else if (s <= endedUpTo && s !in done) {
+                // 切句之后才到的这句增量译文：放进它的临时行，整句译文到了就不再动。
+                rows[s]?.let { id -> updateSegment(id) { if (it.draftTgt || it.tgt.isBlank()) it.copy(tgt = text, draftTgt = true) else it } }
+            }
+            AppLog.d("RustFluid", "增量译文 s=$s #$seq 说出→译文上屏=${shownMs}ms $detail 译=${text.takeLast(20)}")
+        }
+
+        private fun sentenceEnd(s: Long, start: Long, end: Long, reason: String) {
+            endedUpTo = max(endedUpTo, s)
+            val offset = timeOffset()
+            val t0 = start / 16000.0 + offset
+            val t1 = end / 16000.0 + offset
+            spans[s] = t0 to t1
+            ends[s] = end
+            val st = _state.value
+            val src = if (shown == s) st.partialSrc else ""
+            val tgt = if (shown == s) st.partialTgt else ""
+            if (src.isNotBlank()) {
+                val pid = nextTempId.decrementAndGet()
+                rows[s] = pid
+                _state.update {
+                    if (it.sessionId != sessionId) it
+                    else it.copy(
+                        segments = it.segments + LiveSegment(
+                            id = pid, t0 = t0, t1 = t1, srcLang = "", src = src, tgt = tgt, draftTgt = tgt.isNotBlank(),
+                        ),
+                        partialSrc = "", partialTgt = "", partialDraft = false, partialStable = 0,
+                    )
+                }
+            } else if (shown == s) {
+                clearPartial()
+            }
+            AppLog.d(
+                "RustFluid",
+                "分句[$reason] s=$s start=${"%.2f".format(t0)}s len=${"%.2f".format((end - start) / 16000.0)}s " +
+                    "说完→切句=${since(end)}ms 流式原文=${src.length}字",
+            )
+        }
+
+        private suspend fun finalSource(s: Long, text: String) {
+            val pid = rows[s]
+            val (t0, t1) = spans[s] ?: (0.0 to 0.0)
+            val clean = text.trim()
+            if (clean.isEmpty()) {
+                if (pid != null) _state.update { st -> st.copy(segments = st.segments.filterNot { it.id == pid }) }
+                rows.remove(s)
+                return
+            }
+            val lang = if (sourceLangPref != "auto") sourceLangPref else guessLanguage(clean)
+            val id = try {
+                withContext(Dispatchers.IO) { app.db.addSegment(sessionId, t0, t1, lang, clean, null, false) }
+            } catch (t: Throwable) {
+                AppLog.e("RustFluid", "写入字幕失败（可能存储空间不足）", t)
+                nextTempId.decrementAndGet()
+            }
+            rows[s] = id
+            _state.update { st ->
+                if (st.sessionId != sessionId) return@update st
+                val idx = if (pid != null) st.segments.indexOfLast { it.id == pid } else -1
+                val draftTgt = if (idx >= 0) st.segments[idx].tgt else ""
+                val seg = LiveSegment(
+                    id = id, t0 = t0, t1 = t1, srcLang = lang, src = clean, tgt = draftTgt, draftTgt = draftTgt.isNotBlank(),
+                )
+                if (idx >= 0) st.copy(segments = st.segments.toMutableList().also { it[idx] = seg })
+                else st.copy(segments = st.segments + seg)
+            }
+            AppLog.d("RustFluid", "原文上屏 seg=$id s=$s 说完→上屏=${ends[s]?.let { since(it) } ?: -1}ms")
+            if (debugBuild) AppLog.d("RustFluid", "调试原文 seg=$id $clean")
+        }
+
+        private suspend fun finalTranslation(s: Long, text: String, speechEnd: Long, detail: String) {
+            done += s
+            val clean = text.trim()
+            val id = rows[s]
+            val tookMs = since(speechEnd)
+            if (id != null && clean.isNotEmpty()) {
+                updateSegment(id) { it.copy(tgt = clean, draftTgt = false) }
+                if (id > 0) {
+                    runCatching { withContext(Dispatchers.IO) { app.db.updateSegmentTranslation(id, clean) } }
+                        .onFailure { AppLog.e("RustFluid", "写入译文失败 seg=$id", it) }
+                }
+                _state.update { if (it.sessionId == sessionId) it.copy(lastLatencyMs = tookMs) else it }
+            }
+            AppLog.d("RustFluid", "译文完成 seg=${id ?: "-"} s=$s 说完→完成=${tookMs}ms $detail 译=${clean.take(30)}")
+        }
+    }
 
     // ───────────────────────── 流体模式（仅调试包原型） ─────────────────────────
 

@@ -257,7 +257,11 @@ static void android_log_callback(ggml_log_level level, const char *text, void *)
 extern "C" JNIEXPORT void JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_init(JNIEnv *env, jclass, jstring libDir) {
     llama_log_set(android_log_callback, nullptr);
-    if (libDir) {
+    // Debug builds with the Rust core share this process and libllama.so: when the core has loaded
+    // the backends already, loading them again would register every device twice.
+    if (libDir && ggml_backend_dev_count() > 0) {
+        LOGI("backends already loaded in this process (%zu device(s))", ggml_backend_dev_count());
+    } else if (libDir) {
         const char *path = env->GetStringUTFChars(libDir, nullptr);
         LOGI("loading backends from %s", path);
         ggml_backend_load_all_from_path(path);

@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// 仅调试包：-PrustCore=<scripts/build_li_bench_android.sh 的输出目录> 把 Rust 核心（liblocal_interpreter_core.so、
+// 它的 UniFFI Kotlin 绑定和 JNA）编进调试包，流体模式可以用 adb --ez li_fluid_rust true 改走 Rust 核心（见 live/RustFluid.kt）。
+// 不给就和以前一样。
+val rustCoreDir: File? = project.findProperty("rustCore")?.toString()?.takeIf { it.isNotBlank() }?.let { file(it) }
+
 android {
     namespace = "com.localinterpreter.tablet"
     compileSdk = 34
@@ -74,6 +79,23 @@ android {
         }
     }
 
+    if (rustCoreDir != null) {
+        val so = File(rustCoreDir, "liblocal_interpreter_core.so")
+        val bindings = File(rustCoreDir, "kotlin")
+        if (!so.isFile || !bindings.isDirectory) {
+            throw GradleException("-PrustCore=$rustCoreDir 里要有 liblocal_interpreter_core.so 和 kotlin/（build_li_bench_android.sh 的输出）")
+        }
+        // 只放 Rust 核心自己：libllama/libggml*/sherpa/libc++_shared/libomp App 已经带了（同一份源码编的），重复打包会冲突。
+        val jniRoot = layout.buildDirectory.dir("rustCoreJni").get().asFile
+        File(jniRoot, "arm64-v8a").mkdirs()
+        so.copyTo(File(jniRoot, "arm64-v8a/${so.name}"), overwrite = true)
+        sourceSets.getByName("debug") {
+            java.srcDir(bindings)
+            java.srcDir("src/rustcore/java")
+            jniLibs.srcDir(jniRoot)
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -123,5 +145,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    // UniFFI 的 Kotlin 绑定靠 JNA 调 Rust 核心（只在 -PrustCore 时需要）。
+    if (rustCoreDir != null) debugImplementation("net.java.dev.jna:jna:5.14.0@aar")
     testImplementation("junit:junit:4.13.2")
 }

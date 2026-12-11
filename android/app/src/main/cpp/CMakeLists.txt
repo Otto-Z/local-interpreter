@@ -58,7 +58,27 @@ else()
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
 
+# Experimental Adreno GPU translation (llama.cpp OpenCL backend).
+# Needs the Khronos OpenCL headers and a libOpenCL.so to link against (pass OpenCL_INCLUDE_DIR and
+# OpenCL_LIBRARY); the device's own vendor libOpenCL.so is used at runtime and is never packaged.
+option(LOCAL_ENABLE_OPENCL "Build the opt-in OpenCL (Adreno) GPU backend module" OFF)
+if (LOCAL_ENABLE_OPENCL)
+    set(GGML_OPENCL ON CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_EMBED_KERNELS ON CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_USE_ADRENO_KERNELS ON CACHE BOOL "" FORCE)
+else()
+    set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+endif()
+
 add_subdirectory(${LLAMA_SRC} build-llama)
+
+if (LOCAL_ENABLE_OPENCL)
+    # Renamed so ggml_backend_load_all_from_path() never picks it up on its own: the app loads it
+    # explicitly only after the user turns on GPU translation. Probing a GPU driver at every start
+    # would put every user at the mercy of a buggy vendor driver (OpenCL errors abort the process).
+    set(LOCAL_OPENCL_MODULE_NAME "li-gpu-opencl")
+    set_target_properties(ggml-opencl PROPERTIES OUTPUT_NAME "${LOCAL_OPENCL_MODULE_NAME}")
+endif()
 
 add_library(llama-jni SHARED llama-jni.cpp)
 
@@ -74,3 +94,16 @@ target_link_libraries(llama-jni
         llama-common
         android
         log)
+
+# The JNI layer places ggml's OpenMP compute team on chosen cores (see apply_thread_policy).
+find_package(OpenMP)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(llama-jni OpenMP::OpenMP_CXX)
+endif()
+
+if (LOCAL_ENABLE_OPENCL)
+    target_compile_definitions(llama-jni PRIVATE
+            LOCAL_OPENCL_MODULE="lib${LOCAL_OPENCL_MODULE_NAME}.so")
+    # Make sure the module is built (and therefore packaged) together with the JNI library.
+    add_dependencies(llama-jni ggml-opencl)
+endif()

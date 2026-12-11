@@ -4,6 +4,7 @@ import android.app.Application
 import com.localinterpreter.tablet.data.Database
 import com.localinterpreter.tablet.data.Repository
 import com.localinterpreter.tablet.data.Settings
+import com.localinterpreter.tablet.llm.GpuGuard
 import com.localinterpreter.tablet.llm.LlmService
 import com.localinterpreter.tablet.llm.ModelStore
 import com.localinterpreter.tablet.live.LiveController
@@ -38,6 +39,11 @@ class App : Application() {
         instance = this
         AppLog.init(this)
         settings = Settings(this)
+        // 上次在 GPU 初始化或首次 GPU 推理时进程被杀（驱动 abort 抓不到）：自动切回 CPU，避免反复闪退。
+        GpuGuard.consumeCrash(this)?.let { stage ->
+            AppLog.e("App", "上次 GPU 翻译在「$stage」阶段异常退出，已自动关闭 GPU 翻译")
+            if (settings.value.useGpu) settings.update { it.copy(useGpu = false) }
+        }
         db = Database(this)
         val interrupted = try {
             db.finishStaleSessions()

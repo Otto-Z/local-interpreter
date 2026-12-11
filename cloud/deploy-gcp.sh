@@ -25,6 +25,16 @@ steps:
 images: ['${IMAGE}']
 EOF
 
+if [ "${#SYNC_AUTH_TOKEN}" -lt 16 ]; then
+  echo "SYNC_AUTH_TOKEN is too short (need >= 16 chars, e.g. openssl rand -hex 24)" >&2
+  exit 1
+fi
+
+# NOTE: state lives in instance memory and is snapshotted to GCS, so the service MUST run as a
+# single instance (--max-instances=1). With 2+ instances each one overwrites the other's snapshot
+# and devices see different data depending on which instance answers.
+# NOTE: only set ALLOWED_EMAILS when the service sits behind Cloud IAP; on a plain
+# --allow-unauthenticated service the IAP email header is absent and every request gets 403.
 echo "==> Deploying to Cloud Run (${REGION})..."
 gcloud run deploy "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
@@ -32,7 +42,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --image="${IMAGE}" \
   --allow-unauthenticated \
   --min-instances=0 \
-  --max-instances=2 \
+  --max-instances=1 \
   --memory=256Mi \
   --set-env-vars="GCS_BUCKET=${GCS_BUCKET},SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN},ALLOWED_EMAILS=${ALLOWED_EMAILS}"
 

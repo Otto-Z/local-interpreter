@@ -179,6 +179,54 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="本地同传", lifespan=lifespan)
 
 
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+
+
+def _hostname_of(value: str) -> str:
+    """从 Host 头或 Origin 里取出主机名（去掉协议、端口、IPv6 方括号）。"""
+    value = (value or "").strip().lower()
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    value = value.split("/", 1)[0]
+    if value.startswith("["):
+        return value[1:].split("]", 1)[0]
+    return value.rsplit(":", 1)[0] if ":" in value else value
+
+
+class LocalOnlyMiddleware:
+    """只接受发往本机回环地址、且来源也是本机页面的请求。
+
+    服务虽然只监听 127.0.0.1，但浏览器里任何网站都能向它发请求：
+    - DNS 重绑定：恶意域名解析到 127.0.0.1 后即可读取接口返回（含 API Key）；
+    - 跨站请求 / 跨站 WebSocket：例如让任意网页调用 /api/shutdown 或偷听字幕。
+    校验 Host 与 Origin 可以同时挡住这两类攻击。原生壳（无 Origin 头）不受影响。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        host_ok = _hostname_of(headers.get("host", "")) in _LOCAL_HOSTNAMES
+        origin = headers.get("origin", "")
+        # "null" 来源（沙盒 iframe、file://）一律拒绝
+        origin_ok = (not origin) or _hostname_of(origin) in _LOCAL_HOSTNAMES
+        if host_ok and origin_ok:
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        response = JSONResponse({"error": "forbidden"}, status_code=403)
+        await response(scope, receive, send)
+
+
+app.add_middleware(LocalOnlyMiddleware)
+
+
 @app.middleware("http")
 async def no_cache_ui(request, call_next):
     """界面资源禁止缓存，避免 WKWebView 一直用旧脚本/旧样式。"""
@@ -1081,7 +1129,7 @@ async def api_segment_audio(segment_id: int):
     if not rel:
         return JSONResponse({"error": "no audio"}, status_code=404)
     path = (DATA_DIR / rel).resolve()
-    if not str(path).startswith(str(DATA_DIR.resolve())) or not path.exists():
+    if not path.is_relative_to(DATA_DIR.resolve()) or not path.is_file():
         return JSONResponse({"error": "no audio"}, status_code=404)
     return FileResponse(str(path))
 

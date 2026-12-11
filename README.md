@@ -19,6 +19,9 @@ PROJECT_ID=你的GCP项目ID REGION=asia-east1 SYNC_AUTH_TOKEN=$(openssl rand -h
 # 4. 安卓平板：设置 → 存储与诊断 →「Google Cloud 跨端同步」填入同一 URL 与 Token
 ```
 
+> **同步安全说明**：云端服务未配置 `SYNC_AUTH_TOKEN`（或 `ALLOWED_EMAILS`）时会拒绝启动，仅本地调试可用 `ALLOW_UNAUTHENTICATED=1` 显式放开；
+> 各端只允许通过 `https://` 发送同步令牌（本机 / 局域网地址除外）；Cloud Run 必须保持单实例（`--max-instances=1`）。
+
 ---
 
 ## 原版 macOS（Python + Swift 壳）说明

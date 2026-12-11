@@ -1276,6 +1276,11 @@ fn check_lww_tx(
         .optional()?;
     match existing {
         None => Ok(true),
+        // Exactly the version we already hold (duplicate delivery / re-scanned change file):
+        // skip the rewrite so retries are true no-ops and are not reported as fresh changes.
+        Some((ex_ts, ex_dev)) if ex_ts == incoming_updated_at && ex_dev == incoming_device_id => {
+            Ok(false)
+        }
         Some((ex_ts, ex_dev)) => Ok(should_win_lww(
             ex_ts,
             &ex_dev,

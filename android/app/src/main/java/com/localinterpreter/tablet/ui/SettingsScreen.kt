@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
@@ -89,6 +90,7 @@ import com.localinterpreter.tablet.App
 import com.localinterpreter.tablet.data.SettingsData
 import com.localinterpreter.tablet.llm.ApiLlm
 import com.localinterpreter.tablet.llm.DownloadProgress
+import com.localinterpreter.tablet.llm.GpuGuard
 import com.localinterpreter.tablet.llm.Langs
 import com.localinterpreter.tablet.llm.ModelKind
 import com.localinterpreter.tablet.util.AppLog
@@ -151,6 +153,8 @@ fun SettingsScreen(
     var selfTestResult by remember { mutableStateOf("") }
     var evalBusy by remember { mutableStateOf(false) }
     var evalResult by remember { mutableStateOf("") }
+    var tuneBusy by remember { mutableStateOf(false) }
+    var gpuCompareBusy by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var logText by remember { mutableStateOf("") }
     var pendingLogExport by remember { mutableStateOf<String?>(null) }
@@ -161,6 +165,7 @@ fun SettingsScreen(
     var calibMessage by remember { mutableStateOf("") }
     var backendInfo by remember { mutableStateOf("") }
     var gpuAvailable by remember { mutableStateOf(false) }
+    var gpuNotice by remember { mutableStateOf(GpuGuard.notice(context)) }
 
     val modelsMissing = remember(progress, settings.llmMode, settings.modelVariant) {
         !app.models.asrReady() ||
@@ -230,7 +235,7 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         val (summary, hasGpu) = withContext(Dispatchers.IO) {
-            runCatching { app.llm.backendSummary() to app.llm.hasGpuBackend() }.getOrDefault("CPU" to false)
+            runCatching { app.llm.backendSummary() to app.llm.gpuSupported() }.getOrDefault("CPU" to false)
         }
         backendInfo = summary
         gpuAvailable = hasGpu
@@ -413,7 +418,7 @@ fun SettingsScreen(
                                             )
                                             SwitchRow(
                                                 title = "上下文同音字校正",
-                                                subtitle = "用翻译模型修正识别同音错字（会增加延迟）；API 模式自动跳过",
+                                                subtitle = "用本地助教模型修正中文同音错字（助教模型没加载或 API 模式时跳过，不占翻译模型）",
                                                 checked = settings.autoCorrect,
                                                 onChange = { v -> app.settings.update { it.copy(autoCorrect = v) } },
                                             )
@@ -469,7 +474,7 @@ fun SettingsScreen(
                                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                                     ChoiceCard(
                                                         title = "Q4_K_M · 1.1GB",
-                                                        subtitle = "推荐 · 质量与速度均衡",
+                                                        subtitle = "推荐 · 更快、译文更稳",
                                                         selected = settings.modelVariant == "q4",
                                                         modifier = Modifier.weight(1f),
                                                         enabled = !liveBusy && !evalBusy && !selfTestBusy,
@@ -481,7 +486,7 @@ fun SettingsScreen(
                                                     }
                                                     ChoiceCard(
                                                         title = "三元 QAT · 440MB",
-                                                        subtitle = "官方 1.25bit · 提速省内存",
+                                                        subtitle = "官方 1.25bit · 省内存，但比 Q4 慢",
                                                         selected = settings.modelVariant == "q2",
                                                         modifier = Modifier.weight(1f),
                                                         enabled = !liveBusy && !evalBusy && !selfTestBusy,
@@ -510,17 +515,46 @@ fun SettingsScreen(
                                                     )
                                                 }
                                                 if (gpuAvailable) {
+                                                    val gpuEligible = app.llm.gpuEligible(settings)
                                                     Spacer(Modifier.height(6.dp))
                                                     SwitchRow(
-                                                        title = "Vulkan GPU 异构加速（实验性）",
-                                                        subtitle = "将模型层卸载到平板 GPU，驱动不兼容时自动无缝回退 CPU",
+                                                        title = "GPU 加速翻译（实验性）",
+                                                        subtitle = if (gpuEligible) {
+                                                            "只把翻译模型放到平板 GPU，语音识别和助教仍用 CPU，互不抢核心。" +
+                                                                "首次开启要编译 GPU 程序，可能需要一两分钟；不兼容时自动回退 CPU。"
+                                                        } else {
+                                                            "仅支持 Q4_K_M 翻译模型；1.25bit 三元模型的格式 GPU 还不支持，会继续用 CPU。"
+                                                        },
                                                         checked = settings.useGpu,
-                                                        enabled = !liveBusy,
+                                                        enabled = !liveBusy && !evalBusy,
                                                         onChange = { v ->
+                                                            if (v) {
+                                                                GpuGuard.clearNotice(context)
+                                                                gpuNotice = ""
+                                                            }
                                                             app.settings.update { it.copy(useGpu = v) }
-                                                            app.llm.reloadLocalModelsForThreadChange(warmUp = true)
+                                                            app.llm.reloadTranslator(warmUp = true)
                                                         },
                                                     )
+                                                    // translatorStatus 在模型加载完成时会变化，借它触发重新读取当前设备。
+                                                    val device = remember(translatorStatus, settings.useGpu, settings.modelVariant) {
+                                                        app.llm.translatorDeviceLabel()
+                                                    }
+                                                    val gpuLine = when {
+                                                        gpuNotice.isNotBlank() -> gpuNotice
+                                                        settings.useGpu && gpuEligible && device == "CPU" ->
+                                                            "当前翻译在 CPU 上运行：这台设备的 GPU 不可用或初始化失败，已自动回退。"
+                                                        device.isNotBlank() -> "当前翻译运行在：$device"
+                                                        else -> ""
+                                                    }
+                                                    if (gpuLine.isNotBlank()) {
+                                                        Text(
+                                                            gpuLine,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = if (gpuNotice.isNotBlank()) c.warn else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+                                                        )
+                                                    }
                                                 }
                                                 Spacer(Modifier.height(8.dp))
                                                 var llmThreadsDraft by remember(settings.llmThreads) { mutableFloatStateOf(settings.llmThreads.toFloat()) }
@@ -530,7 +564,7 @@ fun SettingsScreen(
                                                     value = llmThreadsDraft,
                                                     range = 1f..8f,
                                                     steps = 6,
-                                                    enabled = !liveBusy,
+                                                    enabled = !liveBusy && !tuneBusy,
                                                     onChange = { v -> llmThreadsDraft = v },
                                                     onFinish = {
                                                         val next = llmThreadsDraft.toInt()
@@ -543,7 +577,7 @@ fun SettingsScreen(
                                                 Spacer(Modifier.height(6.dp))
                                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                     MiniButton(
-                                                        text = if (evalBusy) "评测中…" else "翻译测速",
+                                                        text = if (evalBusy && !tuneBusy && !gpuCompareBusy) "评测中…" else "翻译测速",
                                                         icon = Icons.Default.PlayArrow,
                                                         onClick = {
                                                             if (!evalBusy) {
@@ -557,7 +591,9 @@ fun SettingsScreen(
                                                                             "zh", "en", maxTokens = 96, temperature = 0.0f,
                                                                         ) { if (first == 0L) first = System.currentTimeMillis() }
                                                                         val total = System.currentTimeMillis() - start
-                                                                        evalResult = "首字 ${if (first > 0) first - start else total}ms · 整句 ${total}ms\n$text"
+                                                                        val device = app.llm.translatorDeviceLabel()
+                                                                        evalResult = (if (device.isNotBlank()) "$device · " else "") +
+                                                                            "首字 ${if (first > 0) first - start else total}ms · 整句 ${total}ms\n$text"
                                                                     } catch (e: Exception) {
                                                                         evalResult = "评测失败：${e.message?.take(120)}"
                                                                     } finally {
@@ -568,8 +604,64 @@ fun SettingsScreen(
                                                         },
                                                         enabled = !evalBusy && !liveBusy && !selfTestBusy,
                                                     )
-                                                    Text("用固定例句测试当前首字与整句耗时", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    MiniButton(
+                                                        text = if (tuneBusy) "调优中…" else "自动选线程",
+                                                        icon = Icons.Default.Tune,
+                                                        onClick = {
+                                                            if (!evalBusy) {
+                                                                scope.launch {
+                                                                    evalBusy = true
+                                                                    tuneBusy = true
+                                                                    try {
+                                                                        evalResult = app.llm.autoTuneThreads { msg -> evalResult = msg }
+                                                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                                                        throw e
+                                                                    } catch (e: Exception) {
+                                                                        evalResult = "自动调优失败，已恢复原线程数：${e.message?.take(120)}"
+                                                                    } finally {
+                                                                        tuneBusy = false
+                                                                        evalBusy = false
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        enabled = !evalBusy && !liveBusy && !selfTestBusy,
+                                                    )
+                                                    if (gpuAvailable && settings.llmMode == SettingsData.MODE_BUILTIN) {
+                                                        MiniButton(
+                                                            text = if (gpuCompareBusy) "对比中…" else "对比 CPU/GPU",
+                                                            icon = Icons.Default.Memory,
+                                                            onClick = {
+                                                                if (!evalBusy) {
+                                                                    scope.launch {
+                                                                        evalBusy = true
+                                                                        gpuCompareBusy = true
+                                                                        GpuGuard.clearNotice(context)
+                                                                        gpuNotice = ""
+                                                                        try {
+                                                                            evalResult = app.llm.compareCpuGpu { msg -> evalResult = msg }
+                                                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                                                            throw e
+                                                                        } catch (e: Exception) {
+                                                                            evalResult = "对比失败，已恢复原设置：${e.message?.take(120)}"
+                                                                        } finally {
+                                                                            gpuCompareBusy = false
+                                                                            evalBusy = false
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            enabled = !evalBusy && !liveBusy && !selfTestBusy,
+                                                        )
+                                                    }
                                                 }
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    "测速：用固定例句测当前首字与整句耗时。自动选线程：逐档实测后采用最快的一档，约一分钟。" +
+                                                        if (gpuAvailable) "对比 CPU/GPU：两种都测一遍，采用更快的一种。" else "",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
                                                 if (evalResult.isNotBlank()) {
                                                     Spacer(Modifier.height(8.dp))
                                                     Text(
@@ -635,22 +727,25 @@ fun SettingsScreen(
                                                     },
                                                 )
                                             }
-                                            Spacer(Modifier.height(12.dp))
-                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                            Spacer(Modifier.height(8.dp))
-                                            SliderRow(
-                                                title = "翻译上下文参考",
-                                                valueText = if (settings.translationContext == 0) "关闭（最快）" else "参考前 ${settings.translationContext} 句",
-                                                value = settings.translationContext.toFloat(),
-                                                range = 0f..3f,
-                                                steps = 2,
-                                                onChange = { v -> app.settings.update { it.copy(translationContext = v.toInt().coerceIn(0, 3)) } },
-                                            )
-                                            Text(
-                                                "把最近几句原文作为语境参考，减少代词翻错；默认 1 句兼顾连贯与速度。",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
+                                            // 内置 Hy-MT2 用官方模板、不带前文，这个选项只对 API 翻译有意义。
+                                            if (settings.llmMode == SettingsData.MODE_API) {
+                                                Spacer(Modifier.height(12.dp))
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                                Spacer(Modifier.height(8.dp))
+                                                SliderRow(
+                                                    title = "翻译上下文参考",
+                                                    valueText = if (settings.translationContext == 0) "关闭（最快）" else "参考前 ${settings.translationContext} 句",
+                                                    value = settings.translationContext.toFloat(),
+                                                    range = 0f..3f,
+                                                    steps = 2,
+                                                    onChange = { v -> app.settings.update { it.copy(translationContext = v.toInt().coerceIn(0, 3)) } },
+                                                )
+                                                Text(
+                                                    "把最近几句原文发给 API 作为语境参考，可减少代词翻错，但每句更慢；默认关闭。内置模型始终只翻译当前这一句。",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                     }
                                     item {
@@ -1249,6 +1344,17 @@ fun SettingsScreen(
                                                 checked = settings.latencyProbe,
                                                 onChange = { v -> app.settings.update { it.copy(latencyProbe = v) } },
                                             )
+                                            // 仅可调试安装包：流体模式原型入口（默认开，记住上次的选择）。
+                                            if (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                                                val fluidOn by app.live.fluidDebug.collectAsStateWithLifecycle()
+                                                SwitchRow(
+                                                    title = "流体模式（调试原型）",
+                                                    subtitle = "边听边出原文、每约 3 个词更新译文，句末整句重译替换；下一场同传生效。" +
+                                                        "需要先把流式识别模型放进 Android/data/…/files/fluid/xasr",
+                                                    checked = fluidOn,
+                                                    onChange = { v -> app.live.fluidDebug.value = v },
+                                                )
+                                            }
                                             Spacer(Modifier.height(6.dp))
                                             Row(
                                                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -1787,7 +1893,7 @@ private fun diagnosticHeader(app: App): String {
     val s = app.settings.value
     val st = app.live.state.value
     return buildString {
-        appendLine("翻译：mode=${s.llmMode} variant=${s.modelVariant} useGpu=${s.useGpu} apiBase=${s.apiBaseUrl} apiModel=${s.apiModel}")
+        appendLine("翻译：mode=${s.llmMode} variant=${s.modelVariant} useGpu=${s.useGpu} device=${app.llm.translatorDeviceLabel().ifBlank { "未加载" }} apiBase=${s.apiBaseUrl} apiModel=${s.apiModel}")
         appendLine("识别：source=${s.sourceLang} target=${s.targetLang} pause=${s.pauseMs} noise=${s.noiseSuppression} floor=${"%.4f".format(s.calibratedNoiseFloor)} asrThreads=${s.asrThreads} llmThreads=${s.llmThreads} draft=${s.draftTranslate} diarization=${s.diarization} correct=${s.autoCorrect}")
         appendLine("助教：enabled=${s.assistantEnabled} mode=${s.analysisMode} variant=${s.assistantVariant} apiBase=${s.analysisBaseUrl} model=${s.analysisModel}")
         appendLine("显示：subtitleLines=${s.subtitleLines} size=${s.subtitleSize} liveSize=${s.liveFontSize} showSource=${s.showSource} liveShowSource=${s.liveShowSource} keepAudio=${s.keepAudio}")
@@ -1867,7 +1973,7 @@ private suspend fun runSelfTest(context: android.content.Context, app: App): Str
     }
 }
 
-private fun readWav(context: android.content.Context, asset: String): FloatArray {
+internal fun readWav(context: android.content.Context, asset: String): FloatArray {
     return try {
         val bytes = context.assets.open(asset).readBytes()
         var pos = 12

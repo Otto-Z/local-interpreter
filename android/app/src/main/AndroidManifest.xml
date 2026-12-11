@@ -27,6 +27,12 @@
         android:theme="@style/Theme.LocalInterpreter"
         android:usesCleartextTraffic="true">
 
+        <!-- 实验性 GPU 翻译：Android 12+ 要先声明才能加载厂商的 OpenCL 驱动（Adreno）。
+             required=false：没有这个驱动的设备照样能安装，只是 GPU 开关会回退 CPU。 -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"

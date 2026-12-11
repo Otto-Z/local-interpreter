@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        if (savedInstanceState == null) maybeStartDevBench(intent)
         val openUri = if (savedInstanceState == null && intent?.action == Intent.ACTION_VIEW) intent?.data else null
         val openCourse = intent?.getLongExtra("course_id", -1L)?.takeIf { it > 0 }
         setContent {
@@ -112,8 +113,99 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 仅可调试安装包：adb 传入 li_bench 参数时在应用进程内跑翻译测速（见 DevBench）。 */
+    private fun maybeStartDevBench(intent: Intent?) {
+        // 仅可调试安装包：--ez li_fluid true/false 打开/关闭流体模式原型（下一场同传生效；调试包默认开，选择会被记住）。
+        if (intent?.hasExtra("li_fluid") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid", false)
+            (application as App).live.fluidDebug.value = on
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流体模式=$on")
+        }
+        // 仅可调试安装包：--ez li_fluid_tune false 关掉第二版改进，回到第一版行为做对比（默认开）。
+        if (intent?.hasExtra("li_fluid_tune") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid_tune", true)
+            (application as App).live.fluidTune.value = on
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 第二版改进=$on")
+        }
+        // 仅可调试安装包：--ez li_fluid_ctx true 打开「强切后带上一段原文」（默认关，见 LiveController.fluidContext）。
+        if (intent?.hasExtra("li_fluid_ctx") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid_ctx", false)
+            (application as App).live.fluidContext.value = on
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 带前文=$on")
+        }
+        // 仅可调试安装包：--es li_llm_variant q4/q2/off 临时换内置翻译模型（不写进设置，App 重启就恢复）。
+        if (intent?.hasExtra("li_llm_variant") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val v = intent.getStringExtra("li_llm_variant")?.takeIf { it == "q4" || it == "q2" }
+            (application as App).llm.debugVariant = v
+            com.localinterpreter.tablet.util.AppLog.d("LLM", "调试开关 临时翻译模型=${v ?: "按设置"}")
+            // 马上换上并预热，免得第一句真实字幕等模型加载。
+            (application as App).llm.warmUpTranslator()
+        }
+        // 仅可调试安装包：--ez li_spec true 打开投机解码做对比（默认关，不保存；见 LlmService.speculative）。
+        if (intent?.hasExtra("li_spec") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_spec", false)
+            (application as App).llm.speculative = on
+            com.localinterpreter.tablet.util.AppLog.d("LLM", "调试开关 投机解码=$on")
+        }
+        // 仅可调试安装包：--ei li_fluid_asr_threads 2 流式识别线程数（默认 1，不保存，下一场同传生效）。
+        if (intent?.hasExtra("li_fluid_asr_threads") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val n = intent.getIntExtra("li_fluid_asr_threads", 1).coerceIn(1, 4)
+            (application as App).live.fluidAsrThreads.value = n
+            com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流式识别线程=$n")
+        }
+        // 仅可调试安装包：--ez li_fluid_rust true 流体模式整条走 Rust 核心（包里要带 Rust 核心；不保存，下一场同传生效）。
+        if (intent?.hasExtra("li_fluid_rust") == true &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        ) {
+            val on = intent.getBooleanExtra("li_fluid_rust", false)
+            (application as App).live.fluidRust.value = on
+            com.localinterpreter.tablet.util.AppLog.d(
+                "Fluid",
+                "调试开关 流体模式走 Rust 核心=$on" +
+                    if (com.localinterpreter.tablet.live.RustFluid.engine == null) "（这个包没带 Rust 核心）" else "",
+            )
+        }
+        intent?.getStringExtra("li_sim")?.let { name ->
+            // 仅可调试安装包：用 WAV 模拟麦克风跑一场同传（见 DevBench.startSimulatedLive）。
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            com.localinterpreter.tablet.llm.DevBench.startSimulatedLive(application as App, this, name) {
+                runOnUiThread {
+                    if (!(application as App).live.state.value.running) {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+            return
+        }
+        val spec = intent?.getStringExtra("li_bench") ?: return
+        // 测速期间保持亮屏：一旦锁屏，系统会冻结后台进程，测速就停在半路。
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        com.localinterpreter.tablet.llm.DevBench.maybeStart(
+            application as App, spec, intent.getIntExtra("li_bench_rounds", 1),
+        ) {
+            runOnUiThread {
+                if (!(application as App).live.state.value.running) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        maybeStartDevBench(intent)
         if (intent.action == Intent.ACTION_VIEW && intent.data != null) {
             openLiveSignal.intValue++
             val st = (application as App).live.state.value

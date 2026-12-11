@@ -145,9 +145,82 @@ pub fn hy_mt2_translation(
     out
 }
 
+/// Most glossary pairs put into one prompt (as the app).
+pub const MAX_TERMS: usize = 8;
+
+/// The glossary pairs that occur in `text`, at most [`MAX_TERMS`], in glossary order (port of the
+/// app's `HyMt2Prompt.termsFor`).
+///
+/// A course glossary is written in the course's language; when the translation runs the other
+/// way (the text holds the translation), the pair is turned around. Matching ignores case, and
+/// one-character entries are ignored because they match almost anywhere.
+pub fn terms_in(text: &str, glossary: &[Term]) -> Vec<Term> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let hay = text.to_lowercase();
+    let found = |s: &str| s.chars().count() >= 2 && hay.contains(&s.to_lowercase());
+    let mut out = Vec::new();
+    for t in glossary {
+        let (source, target) = (t.source.trim(), t.target.trim());
+        if source.is_empty() || target.is_empty() {
+            continue;
+        }
+        if found(source) {
+            out.push(Term {
+                source: source.to_owned(),
+                target: target.to_owned(),
+            });
+        } else if found(target) {
+            out.push(Term {
+                source: target.to_owned(),
+                target: source.to_owned(),
+            });
+        }
+        if out.len() >= MAX_TERMS {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn term(s: &str, t: &str) -> Term {
+        Term {
+            source: s.into(),
+            target: t.into(),
+        }
+    }
+
+    #[test]
+    fn terms_in_picks_pairs_found_in_the_text() {
+        let glossary = vec![
+            term("梯度下降", "gradient descent"),
+            term("损失函数", "loss function"),
+            term("x", "叉"),
+            term(" ", "空"),
+        ];
+        assert_eq!(
+            terms_in("用梯度下降最小化", &glossary),
+            vec![term("梯度下降", "gradient descent")]
+        );
+        // The other direction: the text holds the translation, so the pair is turned around.
+        assert_eq!(
+            terms_in("Minimise the Loss Function by gradient descent", &glossary),
+            vec![
+                term("gradient descent", "梯度下降"),
+                term("loss function", "损失函数")
+            ]
+        );
+        assert!(terms_in("x marks the spot", &glossary).is_empty());
+        assert!(terms_in("  ", &glossary).is_empty());
+        let many: Vec<Term> = (0..12).map(|i| term(&format!("词{i}"), "w")).collect();
+        let text: String = (0..12).map(|i| format!("词{i} ")).collect();
+        assert_eq!(terms_in(&text, &many).len(), MAX_TERMS);
+    }
 
     #[test]
     fn chinese_default_template() {

@@ -35,7 +35,7 @@ use core_asr::{AsrStream, SenseVoice, Sherpa, StreamingAsr, Vad, VadConfig};
 use core_live::{
     fluid_join, strip_overlap, words, FluidPacer, FluidTrigger, PacerChange, StablePrefix,
 };
-use core_llama::prompts::{hy_mt2_translation, Term};
+use core_llama::prompts::{hy_mt2_translation, terms_in, Term};
 use core_llama::{ChatPrompt, GenerateOptions, GenerateParams, GenerateStats, LlamaModel};
 
 use crate::cpu::{cpu_cap_ratio, performance_cpus, pin_current_thread, pin_threads_named};
@@ -89,7 +89,8 @@ pub struct FluidOptions {
     /// CJK) and translates Chinese to English and everything else to Chinese.
     pub source_lang: Option<String>,
     pub target_lang: Option<String>,
-    /// Glossary hints added to every prompt.
+    /// The course glossary. Each prompt gets the pairs that occur in its text (either side, at
+    /// most [`core_llama::prompts::MAX_TERMS`]), as the app does.
     pub terms: Vec<Term>,
     /// Offer earlier translations as guesses (speculative decoding). Off by default: on the
     /// tablet only 23–49% of the guessed tokens were kept and checking them cost more than it
@@ -1072,7 +1073,8 @@ fn translate_loop(
         match work {
             Work::Final(f) => {
                 let (src, tgt) = langs(options, &f.text);
-                let user = hy_mt2_translation(&f.text, &src, &tgt, &options.terms);
+                let user =
+                    hy_mt2_translation(&f.text, &src, &tgt, &terms_in(&f.text, &options.terms));
                 let guess = last_display.remove(&f.sentence).unwrap_or_default();
                 let t0 = Instant::now();
                 let g = model.generate_with(
@@ -1123,7 +1125,8 @@ fn translate_loop(
                 }
                 let stable = prefix.stable().to_owned();
                 let (src, tgt) = langs(options, &job.text);
-                let user = hy_mt2_translation(&job.text, &src, &tgt, &options.terms);
+                let user =
+                    hy_mt2_translation(&job.text, &src, &tgt, &terms_in(&job.text, &options.terms));
                 let wait = job.queued.elapsed();
                 let t0 = Instant::now();
                 let mut first: Option<Duration> = None;

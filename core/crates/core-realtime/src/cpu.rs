@@ -230,13 +230,17 @@ mod tests {
         let all: Vec<usize> = current_thread_cpus().unwrap();
         let one = vec![all[0]];
         let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
             .name("li-pin-test-thread-long".into())
             .spawn(move || {
+                // The new thread names itself as it starts: only look it up once it runs.
+                ready_tx.send(()).unwrap();
                 let _ = wait.recv();
                 current_thread_cpus()
             })
             .unwrap();
+        ready.recv().unwrap();
         // The kernel keeps 15 bytes of the name.
         let r = pin_threads_named("li-pin-test-thread-long", &one);
         assert_eq!(

@@ -55,18 +55,33 @@ static BACKEND: OnceLock<()> = OnceLock::new();
 /// `nativeLibraryDir`, so the fastest CPU variant — i8mm / dotprod / sve — is chosen for the
 /// device). With `None`, the default search path (next to the executable) is used; static
 /// desktop builds have their CPU backend compiled in either way.
+///
+/// Inside the Android app the core shares the process, and the same `libllama.so`, with the
+/// app's own JNI layer. When that layer has registered the backends already, they are used as
+/// they are: loading the modules again would list every device twice. The app's log callback
+/// stays in place too.
 pub fn init_backend(lib_dir: Option<&Path>) {
     BACKEND.get_or_init(|| {
         let _guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        // Android builds load every backend as a module, so devices that are present before this
+        // call were loaded by someone else in the process.
+        let shared = cfg!(target_os = "android") && unsafe { sys::ggml_backend_dev_count() } > 0;
         unsafe {
-            sys::llama_log_set(Some(log_callback), std::ptr::null_mut());
-            match lib_dir.and_then(path_to_cstring) {
-                Some(dir) => sys::ggml_backend_load_all_from_path(dir.as_ptr()),
-                None => sys::ggml_backend_load_all(),
+            if !shared {
+                sys::llama_log_set(Some(log_callback), std::ptr::null_mut());
+                match lib_dir.and_then(path_to_cstring) {
+                    Some(dir) => sys::ggml_backend_load_all_from_path(dir.as_ptr()),
+                    None => sys::ggml_backend_load_all(),
+                }
             }
             sys::llama_backend_init();
         }
-        tracing::info!(target: "llama", "backend ready: {}", backend_summary_locked());
+        tracing::info!(
+            target: "llama",
+            "backend ready{}: {}",
+            if shared { " (already loaded in this process)" } else { "" },
+            backend_summary_locked()
+        );
     });
 }
 

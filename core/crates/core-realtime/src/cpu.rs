@@ -5,6 +5,11 @@
 //! `CpuTopology.performanceMask`, fluid v2). Threads inherit the affinity of the thread that
 //! creates them, so pinning the translation thread before its first generation also pins the
 //! llama.cpp compute threads it starts.
+//!
+//! That alone doesn't hold on the tablet: MIUI rewrites the masks later (li-bench printed "pinned
+//! to cpu 3-7" while the thread read back 0-5,7 or 0-7). The app re-pins its OpenMP team before
+//! every inference; [`pin_threads_named`] does the same here by name (the compute threads inherit
+//! the name of the thread that started them) and counts how often a mask had been changed.
 
 /// Performance cores (big + prime) by `cpu_capacity`, the same rule as the app: every core with at
 /// least 60% of the largest capacity. Empty when the topology can't be read or all cores are alike
@@ -72,6 +77,121 @@ fn pin(_cpus: &[usize]) -> bool {
     false
 }
 
+/// What [`pin_threads_named`] found and did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PinReport {
+    /// Threads with the name (the caller and the compute threads it started).
+    pub threads: usize,
+    /// Of those, how many were allowed other cores than asked (someone changed the mask).
+    pub drifted: usize,
+    /// How many could not be pinned.
+    pub failed: usize,
+}
+
+/// Pins every thread of this process named `name` to `cpus` (thread names are cut to 15 bytes, as
+/// Linux stores them). Nothing happens when `cpus` is empty.
+pub fn pin_threads_named(name: &str, cpus: &[usize]) -> PinReport {
+    let mut report = PinReport::default();
+    if cpus.is_empty() {
+        return report;
+    }
+    let name = &name.as_bytes()[..name.len().min(15)];
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return report;
+    };
+    let mut want = cpus.to_vec();
+    want.sort_unstable();
+    want.dedup();
+    for entry in dir.flatten() {
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|t| t.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.strip_suffix(b"\n").unwrap_or(&comm) != name {
+            continue;
+        }
+        report.threads += 1;
+        if thread_cpus(tid).is_some_and(|have| have != want) {
+            report.drifted += 1;
+        }
+        if !pin_thread(tid, &want) {
+            report.failed += 1;
+        }
+    }
+    report
+}
+
+/// Cores the calling thread may run on, as the kernel reports them now.
+pub fn current_thread_cpus() -> Option<Vec<usize>> {
+    thread_cpus(0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn thread_cpus(tid: i32) -> Option<Vec<usize>> {
+    // SAFETY: cpu_set_t is plain data filled in by the kernel.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        Some(
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&c| libc::CPU_ISSET(c, &set))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn thread_cpus(_tid: i32) -> Option<Vec<usize>> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pin_thread(tid: i32, cpus: &[usize]) -> bool {
+    // SAFETY: as in `pin`; another thread of this process may be given a mask by its id.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &c in cpus {
+            if c < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(c, &mut set);
+            }
+        }
+        libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn pin_thread(_tid: i32, _cpus: &[usize]) -> bool {
+    false
+}
+
+/// The lowest "frequency cap / maximum frequency" over the CPU clusters (1.0 = not capped).
+/// Xiaomi's thermal limit shows up here (0.9–1 → 0.5–0.6) while Android's thermal status stays 0.
+/// `None` when it can't be read.
+pub fn cpu_cap_ratio() -> Option<f32> {
+    let dir = std::fs::read_dir("/sys/devices/system/cpu/cpufreq").ok()?;
+    let read = |p: &std::path::Path, f: &str| -> Option<u64> {
+        std::fs::read_to_string(p.join(f)).ok()?.trim().parse().ok()
+    };
+    dir.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("policy"))
+        .filter_map(|e| {
+            let p = e.path();
+            let cap = read(&p, "scaling_max_freq")?;
+            let top = read(&p, "cpuinfo_max_freq").filter(|&t| t > 0)?;
+            Some(cap as f32 / top as f32)
+        })
+        .min_by(f32::total_cmp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +220,48 @@ mod tests {
             assert!(ok);
         }
         assert!(!pin_current_thread(&[]));
+    }
+
+    #[test]
+    fn threads_are_found_by_name_and_drift_is_counted() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let all: Vec<usize> = current_thread_cpus().unwrap();
+        let one = vec![all[0]];
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
+            .name("li-pin-test-thread-long".into())
+            .spawn(move || {
+                let _ = wait.recv();
+                current_thread_cpus()
+            })
+            .unwrap();
+        // The kernel keeps 15 bytes of the name.
+        let r = pin_threads_named("li-pin-test-thread-long", &one);
+        assert_eq!(
+            r,
+            PinReport {
+                threads: 1,
+                drifted: usize::from(all.len() > 1),
+                failed: 0
+            }
+        );
+        let again = pin_threads_named("li-pin-test-thread-long", &one);
+        assert_eq!(again.drifted, 0);
+        go.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Some(one));
+        assert_eq!(pin_threads_named("li-pin-nobody", &all).threads, 0);
+        assert_eq!(
+            pin_threads_named("li-pin-test-thread-long", &[]),
+            PinReport::default()
+        );
+    }
+
+    #[test]
+    fn cap_ratio_is_a_fraction_when_readable() {
+        if let Some(r) = cpu_cap_ratio() {
+            assert!(r > 0.0 && r <= 1.01, "{r}");
+        }
     }
 }

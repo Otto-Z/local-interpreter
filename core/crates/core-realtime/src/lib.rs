@@ -5,9 +5,13 @@
 
 mod cpu;
 mod fluid;
+pub mod splitter;
 
-pub use cpu::{performance_cpus, pin_current_thread};
+pub use cpu::{
+    cpu_cap_ratio, current_thread_cpus, performance_cpus, pin_current_thread, pin_threads_named,
+    PinReport,
+};
 pub use fluid::{
-    guess_lang, Draft, FinalTranslation, FluidEngines, FluidEvent, FluidOptions, FluidSession,
-    FluidSink, FluidSummary, FLUID_MAX_TOKENS, SAMPLE_RATE,
+    guess_lang, CutReason, Draft, FinalTranslation, FluidEngines, FluidEvent, FluidOptions,
+    FluidSession, FluidSink, FluidSummary, FLUID_MAX_TOKENS, SAMPLE_RATE, TRANSLATE_THREAD,
 };

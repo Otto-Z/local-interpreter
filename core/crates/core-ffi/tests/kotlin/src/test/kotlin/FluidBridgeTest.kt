@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import uniffi.local_interpreter_core.FfiCutReason
 import uniffi.local_interpreter_core.FfiEngineConfig
 import uniffi.local_interpreter_core.FfiFluidEvent
 import uniffi.local_interpreter_core.FfiFluidOptions
@@ -64,7 +65,7 @@ class FluidBridgeTest {
                 streamingAsrThreads = 1,
                 vadModel = File(assets, "silero_vad.onnx").path,
                 pauseMs = 400u,
-                maxSentenceSeconds = 8f,
+                maxSentenceSeconds = 0f,
                 sensevoiceModel = null,
                 sensevoiceTokens = null,
                 sensevoiceThreads = 1,
@@ -77,7 +78,8 @@ class FluidBridgeTest {
         val session = engine.startFluid(
             FfiFluidOptions(
                 sourceLang = null, targetLang = null, terms = emptyList(),
-                guess = true, tune = true, step = 3u, maxStep = 5u, pinTranslator = true,
+                guess = false, tune = true, step = 3u, maxStep = 5u, pinTranslator = true,
+                split = true, noiseFloor = null,
             ),
             object : FluidListener {
                 override fun onEvent(event: FfiFluidEvent) {
@@ -99,7 +101,12 @@ class FluidBridgeTest {
         assertTrue("the recording has speech", summary.sentences >= 1u)
         val ends = events.filterIsInstance<FfiFluidEvent.SentenceEnd>()
         assertEquals(summary.sentences.toInt(), ends.size)
-        assertEquals(ends.indices.map { it.toULong() }, ends.map { it.sentence })
+        assertEquals(ends.map { it.sentence }.sorted().distinct(), ends.map { it.sentence })
+        assertEquals(
+            summary.sentences,
+            summary.cutsPause + summary.cutsLong + summary.cutsForced,
+        )
+        assertEquals(summary.cutsLong + summary.cutsForced, ends.count { it.reason != FfiCutReason.PAUSE }.toULong())
         assertTrue(events.any { it is FfiFluidEvent.Source && it.text.isNotEmpty() })
         val finalSources = events.filterIsInstance<FfiFluidEvent.FinalSource>().map { it.sentence }
         val finals = events.filterIsInstance<FfiFluidEvent.Final>().map { it.translation.sentence }
@@ -118,8 +125,9 @@ class FluidBridgeTest {
             )
         )
         assertTrue(t.stats.generatedTokens in 1u..4u)
-        println("bridge ok: ${summary.sentences} sentences, ${events.size} events, " +
-            "translator cpus ${summary.translatorCpus}, backend ${engine.backendSummary()}")
+        println("bridge ok: ${summary.sentences} sentences (${ends.map { it.reason }}), ${events.size} events, " +
+            "translator cpus ${summary.translatorCpus} (${summary.translatorThreads} threads), " +
+            "backend ${engine.backendSummary()}")
         session.close()
         engine.close()
     }

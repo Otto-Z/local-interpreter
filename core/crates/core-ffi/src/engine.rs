@@ -24,8 +24,8 @@ use core_llama::{
     ChatPrompt, GenerateOptions, GenerateParams, GenerateStats, LlamaModel, ModelConfig,
 };
 use core_realtime::{
-    Draft, FinalTranslation, FluidEngines, FluidEvent, FluidOptions, FluidSession, FluidSink,
-    FluidSummary,
+    CutReason, Draft, FinalTranslation, FluidEngines, FluidEvent, FluidOptions, FluidSession,
+    FluidSink, FluidSummary,
 };
 
 use crate::CoreError;
@@ -49,7 +49,8 @@ pub struct FfiEngineConfig {
     pub streaming_asr_threads: i32,
     /// `silero_vad.onnx`
     pub vad_model: String,
-    /// Pause that ends a sentence, and the hard cut for long sentences.
+    /// Pause that ends a sentence, and the VAD's own limit (0: 14 s, as the app). Long sentences
+    /// are cut earlier by the session ([`FfiFluidOptions::split`]).
     pub pause_ms: u32,
     pub max_sentence_seconds: f32,
     /// SenseVoice `model.int8.onnx` + `tokens.txt` for the final text of each sentence; `None`
@@ -133,13 +134,19 @@ pub struct FfiFluidOptions {
     pub target_lang: Option<String>,
     pub terms: Vec<FfiTerm>,
     /// Offer earlier translations as guesses (speculative decoding; never changes the text).
+    /// Leave off: it was slower on the tablet, in the app and in the core.
     pub guess: bool,
-    /// Widen the word step while translations are slow.
+    /// Widen the word step while translations are slow, and hold incremental translations while
+    /// a cut is imminent.
     pub tune: bool,
     pub step: u32,
     pub max_step: u32,
-    /// Pin translation to the performance cores (what fixed MIUI's slowdown in the app).
+    /// Pin translation to the performance cores before every generation (MIUI resets masks).
     pub pin_translator: bool,
+    /// Cut long sentences like the app (short pauses after 5 s, forced at 8 s).
+    pub split: bool,
+    /// Measured room noise level (RMS) from the app's calibration, if any.
+    pub noise_floor: Option<f32>,
 }
 
 impl From<FfiFluidOptions> for FluidOptions {
@@ -153,6 +160,8 @@ impl From<FfiFluidOptions> for FluidOptions {
             step: o.step,
             max_step: o.max_step,
             pin_translator: o.pin_translator,
+            split: o.split,
+            noise_floor: o.noise_floor,
             ..Default::default()
         }
     }
@@ -226,6 +235,27 @@ impl From<FinalTranslation> for FfiFinalTranslation {
     }
 }
 
+/// Why a sentence ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCutReason {
+    /// The VAD heard a pause, or the input ended.
+    Pause,
+    /// A shorter pause in a sentence longer than 5 s.
+    LongSentence,
+    /// 8 s without a pause.
+    Forced,
+}
+
+impl From<CutReason> for FfiCutReason {
+    fn from(r: CutReason) -> Self {
+        match r {
+            CutReason::Pause => Self::Pause,
+            CutReason::LongSentence => Self::LongSentence,
+            CutReason::Forced => Self::Forced,
+        }
+    }
+}
+
 /// What the fluid session asks the UI to show. Sample positions count 16 kHz samples from the
 /// first pushed one.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -246,6 +276,12 @@ pub enum FfiFluidEvent {
         sentence: u64,
         start_sample: u64,
         end_sample: u64,
+        reason: FfiCutReason,
+    },
+    /// The streaming text of `sentence` was noise: clear it. No final follows; the next source
+    /// belongs to `sentence + 1`.
+    SourceDropped {
+        sentence: u64,
     },
     /// Final recognition of a finished sentence (replaces its streaming text).
     FinalSource {
@@ -293,11 +329,14 @@ impl From<FluidEvent> for FfiFluidEvent {
                 sentence,
                 start_sample,
                 end_sample,
+                reason,
             } => Self::SentenceEnd {
                 sentence,
                 start_sample,
                 end_sample,
+                reason: reason.into(),
             },
+            FluidEvent::SourceDropped { sentence } => Self::SourceDropped { sentence },
             FluidEvent::FinalSource { sentence, text } => Self::FinalSource { sentence, text },
             FluidEvent::Final(f) => Self::Final {
                 translation: f.into(),
@@ -317,23 +356,43 @@ impl From<FluidEvent> for FfiFluidEvent {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiFluidSummary {
     pub sentences: u64,
+    /// Sentences cut by the VAD, at a short pause of a long sentence, and forced at 8 s.
+    pub cuts_pause: u64,
+    pub cuts_long: u64,
+    pub cuts_forced: u64,
+    pub sources_dropped: u64,
     pub samples: u64,
     pub drafts: u32,
     pub drafts_discarded: u32,
     pub drafts_superseded: u32,
+    /// Incremental requests held back because a cut was imminent.
+    pub drafts_held: u32,
     /// Cores translation was pinned to (empty: not pinned).
     pub translator_cpus: Vec<u32>,
+    /// Most threads pinned at once, and how often their masks had been changed by the system.
+    pub translator_threads: u32,
+    pub translator_mask_drift: u32,
+    /// Lowest CPU frequency cap seen (fraction of the maximum).
+    pub cpu_cap_min: Option<f32>,
 }
 
 impl From<FluidSummary> for FfiFluidSummary {
     fn from(s: FluidSummary) -> Self {
         Self {
             sentences: s.sentences,
+            cuts_pause: s.cuts_pause,
+            cuts_long: s.cuts_long,
+            cuts_forced: s.cuts_forced,
+            sources_dropped: s.sources_dropped,
             samples: s.samples,
             drafts: s.drafts as u32,
             drafts_discarded: s.drafts_discarded as u32,
             drafts_superseded: s.drafts_superseded as u32,
+            drafts_held: s.drafts_held as u32,
             translator_cpus: s.translator_cpus.iter().map(|&c| c as u32).collect(),
+            translator_threads: s.translator_threads as u32,
+            translator_mask_drift: s.translator_mask_drift as u32,
+            cpu_cap_min: s.cpu_cap_min,
         }
     }
 }

@@ -11,6 +11,9 @@ use crate::{
     cstring, model_path, owned_str, sample_count, sys, AsrError, Result, Sherpa, SAMPLE_RATE,
 };
 
+/// Silence fed after the last sample so the final word is decoded (0.66 s).
+const TAIL_PADDING: usize = 10_560;
+
 #[derive(Debug, Clone)]
 pub struct StreamingAsrConfig {
     pub encoder: PathBuf,
@@ -228,14 +231,21 @@ impl AsrStream {
     }
 
     /// Marks the end of the audio so the last partial chunk is decoded too (call
-    /// [`decode`](Self::decode) afterwards).
+    /// [`decode`](Self::decode) afterwards). Adds 0.66 s of silence first, as sherpa-onnx's
+    /// examples do: without it the model's look-ahead never sees the last word and drops it.
+    /// The padding is not counted in [`samples_fed`](Self::samples_fed).
     pub fn finish(&mut self) {
-        // SAFETY: live stream.
+        let tail = [0f32; TAIL_PADDING];
+        // SAFETY: live stream; the call copies the samples.
         unsafe {
-            self.asr
-                .sherpa
-                .api()
-                .SherpaOnnxOnlineStreamInputFinished(self.ptr)
+            let api = self.asr.sherpa.api();
+            api.SherpaOnnxOnlineStreamAcceptWaveform(
+                self.ptr,
+                SAMPLE_RATE,
+                tail.as_ptr(),
+                TAIL_PADDING as i32,
+            );
+            api.SherpaOnnxOnlineStreamInputFinished(self.ptr)
         }
     }
 

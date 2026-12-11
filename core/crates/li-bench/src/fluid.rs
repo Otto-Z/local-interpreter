@@ -3,11 +3,11 @@
 //! listener would see.
 //!
 //! * Audio is pushed in 32 ms blocks at the recording's pace (or `--speed` times faster), like a
-//!   microphone. The session runs streaming recognition (partial source text), the Silero VAD
-//!   (sentence cuts), incremental translation every few new words (stable prefix forced, previous
-//!   tail offered as a guess) and, at every cut, final recognition (SenseVoice with
-//!   `--sensevoice`, as the app does, otherwise the streaming model) plus a full retranslation that
-//!   replaces the drafts.
+//!   microphone. The session runs streaming recognition (partial source text), the Silero VAD and
+//!   the app's long-sentence splitter (sentence cuts), incremental translation every few new words
+//!   (stable prefix forced; with `--draft` the previous tail is offered as a guess) and, at every
+//!   cut, final recognition (SenseVoice with `--sensevoice`, as the app does, otherwise the
+//!   streaming model) plus a full retranslation that replaces the drafts.
 //!
 //! Times are reported in wall-clock milliseconds, measured from when a word was spoken (its token
 //! timestamp) or a sentence ended (VAD cut point) to when the text would be on screen.
@@ -41,6 +41,7 @@ struct FluidArgs {
     tgt: Option<String>,
     draft: bool,
     tune: bool,
+    split: bool,
     pin: bool,
     step: u32,
     pause_ms: u32,
@@ -63,12 +64,14 @@ fn usage() -> ! {
          --asr-threads N        streaming recognizer threads (default 1)\n\
          --speed X              feed audio X times faster than real time (default 1)\n\
          --src LANG --tgt LANG  languages (default: guessed from the text; zh<->en)\n\
-         --no-draft             no speculative decoding (for A/B runs)\n\
-         --no-tune              fixed step, no pacing by translation time\n\
+         --draft                offer earlier translations as guesses (speculative\n\
+         \x20                      decoding; off by default, it was slower on the tablet)\n\
+         --no-tune              fixed step, no pacing, no holding before cuts\n\
+         --no-split             only the VAD cuts (no 5 s / 8 s long-sentence cuts)\n\
          --no-pin               don't pin translation to the performance cores\n\
          --step N               words per incremental translation (default 3)\n\
          --pause-ms N           VAD pause that ends a sentence (default 400)\n\
-         --max-sentence S       VAD hard cut in seconds (default 8, like the app)\n\
+         --max-sentence S       the VAD's own limit in seconds (default 14, like the app)\n\
          --json FILE            write every event and the summary as JSON\n\
          --verbose              print every update"
     );
@@ -88,12 +91,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> FluidArgs {
         speed: 1.0,
         src: None,
         tgt: None,
-        draft: true,
+        draft: false,
         tune: true,
+        split: true,
         pin: true,
         step: 3,
         pause_ms: 400,
-        max_sentence: 8.0,
+        max_sentence: 14.0,
         json: None,
         verbose: false,
     };
@@ -118,8 +122,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> FluidArgs {
             "--speed" => a.speed = val(&mut it, &arg).parse().unwrap_or_else(|_| usage()),
             "--src" => a.src = Some(val(&mut it, &arg)),
             "--tgt" => a.tgt = Some(val(&mut it, &arg)),
+            "--draft" => a.draft = true,
             "--no-draft" => a.draft = false,
             "--no-tune" => a.tune = false,
+            "--no-split" => a.split = false,
             "--no-pin" => a.pin = false,
             "--step" => a.step = val(&mut it, &arg).parse().unwrap_or_else(|_| usage()),
             "--pause-ms" => a.pause_ms = val(&mut it, &arg).parse().unwrap_or_else(|_| usage()),
@@ -153,7 +159,6 @@ fn beside_exe(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Mostly CJK → Chinese, otherwise English.
 /// Audio clock: where the "microphone" is now, in samples.
 #[derive(Clone)]
 struct Clock {
@@ -289,9 +294,30 @@ impl FluidSink for BenchSink {
                 st.failures += 1;
                 eprintln!("[error e{sentence}] {message}");
             }
-            FluidEvent::SentenceEnd { .. }
-            | FluidEvent::FinalSource { .. }
-            | FluidEvent::DraftDiscarded { .. } => {}
+            FluidEvent::SentenceEnd {
+                sentence,
+                start_sample,
+                end_sample,
+                reason,
+            } => {
+                let len_ms = (end_sample - start_sample) as f64 / RATE * 1000.0;
+                if self.verbose {
+                    println!("[cut e{sentence}] {reason:?} after {len_ms:.0}ms of speech");
+                }
+                st.events.push(json!({
+                    "type": "cut", "epoch": sentence, "reason": format!("{reason:?}"),
+                    "start_ms": start_sample as f64 / RATE * 1000.0, "len_ms": len_ms,
+                    "cut_after_end_ms": self.clock.ms_since(end_sample),
+                }));
+            }
+            FluidEvent::SourceDropped { sentence } => {
+                if self.verbose {
+                    println!("[noise e{sentence}] streaming text dropped");
+                }
+                st.events
+                    .push(json!({"type": "dropped", "epoch": sentence}));
+            }
+            FluidEvent::FinalSource { .. } | FluidEvent::DraftDiscarded { .. } => {}
         }
     }
 }
@@ -354,7 +380,7 @@ pub fn run(args: impl Iterator<Item = String>) {
         fail(format!("{} is {rate} Hz; need 16 kHz mono", wav.display()));
     }
     println!(
-        "fluid: {} ({:.1}s) at {}x, model {}, {} threads, asr {} thread(s), draft={} tune={} step={}",
+        "fluid: {} ({:.1}s) at {}x, model {}, {} threads, asr {} thread(s), draft={} tune={} split={} step={}",
         wav.display(),
         audio.len() as f64 / RATE,
         a.speed,
@@ -363,6 +389,7 @@ pub fn run(args: impl Iterator<Item = String>) {
         a.asr_threads,
         a.draft,
         a.tune,
+        a.split,
         a.step
     );
 
@@ -394,6 +421,7 @@ pub fn run(args: impl Iterator<Item = String>) {
         target_lang: a.tgt.clone(),
         guess: a.draft,
         tune: a.tune,
+        split: a.split,
         step: a.step,
         pin_translator: a.pin,
         keep_decode_times: true,
@@ -430,14 +458,25 @@ pub fn run(args: impl Iterator<Item = String>) {
         }
     };
     println!();
-    println!("sentences (VAD cuts): {}", summary.sentences);
+    println!(
+        "sentences: {} (VAD pause {}, long-sentence pause {}, forced at 8 s {}); noise texts dropped: {}",
+        summary.sentences,
+        summary.cuts_pause,
+        summary.cuts_long,
+        summary.cuts_forced,
+        summary.sources_dropped
+    );
     if summary.translator_cpus.is_empty() {
-        println!("translation thread: not pinned");
+        println!("translation threads: not pinned");
     } else {
         println!(
-            "translation thread pinned to cpu {:?}",
-            summary.translator_cpus
+            "translation threads: {} pinned to cpu {:?} before every generation; masks found changed {} times",
+            summary.translator_threads, summary.translator_cpus, summary.translator_mask_drift
         );
+    }
+    match summary.cpu_cap_min {
+        Some(c) => println!("lowest CPU frequency cap: {:.0}%", c * 100.0),
+        None => println!("CPU frequency cap: unreadable"),
     }
     println!("                                      median    p90    max   (ms)");
     println!("word spoken  -> source on screen    {}", trio(&st.src_ms));
@@ -470,8 +509,8 @@ pub fn run(args: impl Iterator<Item = String>) {
         ratio(st.inc_accepted, st.inc_checked)
     );
     println!(
-        "incremental translations discarded at a cut: {}, superseded before start: {}",
-        summary.drafts_discarded, summary.drafts_superseded
+        "incremental translations discarded at a cut: {}, superseded before start: {}, held for a cut: {}",
+        summary.drafts_discarded, summary.drafts_superseded, summary.drafts_held
     );
     for c in &st.step_changes {
         println!("step change: {c}");
@@ -484,8 +523,14 @@ pub fn run(args: impl Iterator<Item = String>) {
         let out = json!({
             "wav": wav.display().to_string(), "speed": a.speed, "model": a.model.display().to_string(),
             "threads": a.threads, "asr_threads": a.asr_threads, "draft": a.draft, "tune": a.tune,
+            "split": a.split,
             "translator_cpus": summary.translator_cpus,
+            "translator_threads": summary.translator_threads,
+            "translator_mask_drift": summary.translator_mask_drift,
+            "cpu_cap_min": summary.cpu_cap_min,
             "sentences": summary.sentences,
+            "cuts": {"pause": summary.cuts_pause, "long_sentence": summary.cuts_long, "forced": summary.cuts_forced},
+            "sources_dropped": summary.sources_dropped,
             "src_ms": {"median": pct(&st.src_ms, 0.5), "p90": pct(&st.src_ms, 0.9), "max": pct(&st.src_ms, 1.0)},
             "tgt_ms": {"median": pct(&st.tgt_ms, 0.5), "p90": pct(&st.tgt_ms, 0.9), "max": pct(&st.tgt_ms, 1.0)},
             "final_ms": {"median": pct(&st.final_ms, 0.5), "p90": pct(&st.final_ms, 0.9), "max": pct(&st.final_ms, 1.0)},
@@ -495,6 +540,7 @@ pub fn run(args: impl Iterator<Item = String>) {
             "final_guess": {"checked": st.final_checked, "kept": st.final_accepted, "tokens": st.final_tokens, "steps": st.final_steps},
             "inc_guess": {"checked": st.inc_checked, "kept": st.inc_accepted, "tokens": st.inc_tokens, "steps": st.inc_steps},
             "wasted": summary.drafts_discarded, "superseded": summary.drafts_superseded,
+            "held": summary.drafts_held,
             "step_changes": st.step_changes, "errors": st.failures,
             "events": st.events,
         });

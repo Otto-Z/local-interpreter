@@ -31,8 +31,8 @@ fn engines() -> Option<FluidEngines> {
         StreamingAsrConfig::from_dir(&asr_dir).unwrap(),
     )
     .unwrap();
-    let mut vad = VadConfig::new(assets().join("silero_vad.onnx"), 400);
-    vad.max_speech = 8.0;
+    // The app's VAD limit; the session's splitter cuts long sentences at 5–8 s.
+    let vad = VadConfig::new(assets().join("silero_vad.onnx"), 400);
     let mut mc = ModelConfig::new(&gguf);
     mc.n_ctx = 1024;
     mc.threads = 2;
@@ -77,6 +77,8 @@ fn every_cut_sentence_is_recognised_and_retranslated_in_order() {
         &engines,
         FluidOptions {
             keep_decode_times: true,
+            // Off by default; keep the speculative path covered here.
+            guess: true,
             ..Default::default()
         },
         sink,
@@ -99,10 +101,15 @@ fn every_cut_sentence_is_recognised_and_retranslated_in_order() {
     assert!(summary.sentences >= 1, "the test recording has speech");
     assert!(!summary.decode_times.is_empty());
 
-    let mut ends = Vec::new();
+    assert_eq!(
+        summary.cuts_pause + summary.cuts_long + summary.cuts_forced,
+        summary.sentences
+    );
+    let mut ends: Vec<u64> = Vec::new();
     let mut finals = Vec::new();
     let mut final_sources = Vec::new();
     let mut source_sentence = 0u64;
+    let mut last_end = 0u64;
     let mut saw_source = false;
     for e in events.iter() {
         match e {
@@ -124,14 +131,26 @@ fn every_cut_sentence_is_recognised_and_retranslated_in_order() {
                 sentence,
                 start_sample,
                 end_sample,
+                reason,
             } => {
-                assert_eq!(
-                    *sentence,
-                    ends.len() as u64,
+                assert!(
+                    ends.last().is_none_or(|&l| l < *sentence),
                     "sentences are numbered in cut order"
                 );
                 assert!(start_sample < end_sample && *end_sample <= summary.samples);
+                assert!(
+                    ends.is_empty() || *start_sample >= last_end,
+                    "no audio is sent twice"
+                );
+                last_end = *end_sample;
+                // A split piece is at most ~9 s (8 s plus the last second searched for a pause).
+                if *reason != core_realtime::CutReason::Pause {
+                    assert!(end_sample - start_sample <= 16_000 * 9 + 512, "{reason:?}");
+                }
                 ends.push(*sentence);
+            }
+            FluidEvent::SourceDropped { sentence } => {
+                assert!(!ends.contains(sentence), "a cut sentence is never dropped");
             }
             FluidEvent::FinalSource { sentence, text } => {
                 assert!(

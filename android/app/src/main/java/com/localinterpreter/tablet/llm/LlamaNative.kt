@@ -31,7 +31,14 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
     ): String = rwLock.read {
         val h = handle
         if (closed || h == 0L) return ""
-        return generate(h, system, user, maxTokens, temperature, callback)
+        // 记下正在生成的线程，状态日志用它查翻译实际跑在哪个核上。
+        val tid = android.os.Process.myTid()
+        activeTid = tid
+        try {
+            return generate(h, system, user, maxTokens, temperature, callback)
+        } finally {
+            if (activeTid == tid) activeTid = 0
+        }
     }
 
     /**
@@ -48,6 +55,23 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             if (!closed && h != 0L) setBackground(h, background)
         } finally {
             lock.unlock()
+        }
+    }
+
+    /**
+     * 上一次 [generate] 的耗时统计：[0] prompt token 数、[1] 其中命中 KV 前缀缓存的数量、[2] prefill 微秒、
+     * [3] 生成 token 数、[4] 解码微秒、[5] 从调用到吐出第一个字的微秒。句柄已关闭时返回 null。
+     */
+    fun lastStats(): LongArray? = rwLock.read {
+        val h = handle
+        if (closed || h == 0L) null else runCatching { nativeLastStats(h) }.getOrNull()
+    }
+
+    /** 把推理线程固定到 [cpuMask] 指定的核上（0 = 交给系统调度），并可调整 nice 值（0 = 不变）。 */
+    fun setThreadPolicy(cpuMask: Long, nice: Int) {
+        rwLock.read {
+            val h = handle
+            if (!closed && h != 0L) nativeSetThreadPolicy(h, cpuMask, nice)
         }
     }
 
@@ -128,6 +152,11 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             }.getOrDefault("CPU")
         }
 
+        /** 正在调用 [generate] 的线程 id（0 = 没有在生成）。只用于日志。 */
+        @Volatile
+        var activeTid: Int = 0
+            private set
+
         /**
          * 最终识别排队/进行期间调用：让后台生成暂停 [holdMs] 毫秒（0 = 立即解除）。
          * 到期自动失效，所以即使漏掉一次解除，助教也不会被永久卡住。
@@ -136,8 +165,9 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             runCatching { nativeHoldForeground(holdMs) }
         }
 
-        fun load(modelPath: String, contextSize: Int, threads: Int, gpuLayers: Int = 0): LlamaNative? {
-            val h = create(modelPath, contextSize, threads, gpuLayers)
+        /** [threadsBatch] = prefill（读入提示词）用的线程数；0 = 按 [threads] 自动决定。 */
+        fun load(modelPath: String, contextSize: Int, threads: Int, gpuLayers: Int = 0, threadsBatch: Int = 0): LlamaNative? {
+            val h = create(modelPath, contextSize, threads, threadsBatch, gpuLayers)
             return if (h == 0L) null else LlamaNative(h)
         }
 
@@ -157,7 +187,7 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         private external fun nativeGpuLayers(handle: Long): Int
 
         @JvmStatic
-        private external fun create(modelPath: String, nCtx: Int, nThreads: Int, nGpuLayers: Int): Long
+        private external fun create(modelPath: String, nCtx: Int, nThreads: Int, nThreadsBatch: Int, nGpuLayers: Int): Long
 
         @JvmStatic
         private external fun generate(
@@ -171,6 +201,12 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
 
         @JvmStatic
         private external fun setBackground(handle: Long, background: Boolean)
+
+        @JvmStatic
+        private external fun nativeLastStats(handle: Long): LongArray?
+
+        @JvmStatic
+        private external fun nativeSetThreadPolicy(handle: Long, cpuMask: Long, nice: Int)
 
         @JvmStatic
         private external fun nativeHoldForeground(holdMs: Long)

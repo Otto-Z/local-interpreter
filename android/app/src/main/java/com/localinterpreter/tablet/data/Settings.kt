@@ -36,7 +36,8 @@ data class SettingsData(
     val firstRunDone: Boolean = false,
     val asrThreads: Int = 4,
     val llmThreads: Int = 4,
-    val translationContext: Int = 1,
+    /** 只对 API 翻译生效：带上前几句原文。内置 Hy-MT2 用官方模板，不带前文（带了会重复翻译上一句，也更慢）。 */
+    val translationContext: Int = 0,
     /** 环境抗噪档位：sensitive（灵敏/远场）| standard（标准）| strict（强力抗噪） */
     val noiseSuppression: String = "standard",
     /** 2 秒环境测噪校准得到的初始底噪基线（RMS）；0 表示未校准使用默认自适应初始值。 */
@@ -89,24 +90,32 @@ class Settings(context: Context) {
     private fun load(): SettingsData {
         val cores = Runtime.getRuntime().availableProcessors()
         // 识别和翻译不会同时跑满（翻译排在分句之后），按核心数给足线程收益最大；
-        // 4 核实测：2 线程首字 2243ms，4 线程 1240ms。留 1 核给界面/音频后取上限 6。
+        // 4 核实测：2 线程首字 2243ms，4 线程 1240ms。
         val asrThreads = (cores / 2).coerceIn(2, 6)
-        val recommendedLlmThreads = (cores - 1).coerceIn(2, 6)
+        // 翻译默认最多 4 线程。2026-12-09 骁龙 8 Gen 2（8 核）实测：4 线程最快（Q4 约 0.9 秒/句），
+        // 5 线程变慢，6 线程解码掉到 0.4 tok/s（会落到小核上互相等）。以前的默认 cores-1（上限 6）在 8 核机上就是 6。
+        val recommendedLlmThreads = (cores - 1).coerceIn(2, 4)
+        val oldAutoLlmThreads = (cores - 1).coerceIn(2, 6)
         val d = SettingsData(asrThreads = asrThreads, llmThreads = recommendedLlmThreads)
         // 2.2.6-2.2.8 在多核设备上默认只给了 2 个推理线程，一次性迁移到推荐值；
         // 之后若用户手动改回 2 线程（例如为了省电降温），必须尊重用户选择不再覆盖。
-        val storedLlmThreadsRaw = prefs.getInt("llmThreads", recommendedLlmThreads)
-        val llmThreads = if (!prefs.getBoolean("migratedLlmThreads23", false)) {
+        var storedLlmThreadsRaw = prefs.getInt("llmThreads", recommendedLlmThreads)
+        if (!prefs.getBoolean("migratedLlmThreads23", false)) {
             prefs.edit().putBoolean("migratedLlmThreads23", true).apply()
             if (storedLlmThreadsRaw == 2 && recommendedLlmThreads > 2) {
                 prefs.edit().putInt("llmThreads", recommendedLlmThreads).apply()
-                recommendedLlmThreads
-            } else {
-                storedLlmThreadsRaw
+                storedLlmThreadsRaw = recommendedLlmThreads
             }
-        } else {
-            storedLlmThreadsRaw
         }
+        // 2.5.3：存着的还是旧的自动默认值（例如 8 核机上的 6）就一次性降到 4；用户自己挑的其他值不动。
+        if (!prefs.getBoolean("migratedLlmThreads253", false)) {
+            prefs.edit().putBoolean("migratedLlmThreads253", true).apply()
+            if (storedLlmThreadsRaw == oldAutoLlmThreads && storedLlmThreadsRaw > recommendedLlmThreads) {
+                prefs.edit().putInt("llmThreads", recommendedLlmThreads).apply()
+                storedLlmThreadsRaw = recommendedLlmThreads
+            }
+        }
+        val llmThreads = storedLlmThreadsRaw
         return SettingsData(
             llmMode = (prefs.getString("llmMode", d.llmMode) ?: d.llmMode)
                 .takeIf { it == SettingsData.MODE_BUILTIN || it == SettingsData.MODE_API } ?: SettingsData.MODE_BUILTIN,

@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit
 enum class ModelKind(val id: String, val title: String, val detail: String, val approxBytes: Long) {
     SENSEVOICE("sensevoice", "SenseVoice 识别模型", "中/英/日/韩/粤语，自带标点，约 240MB", 239_000_000),
     TRANSLATOR("translator", "翻译模型 Hy-MT2-1.8B", "本地流式翻译，完全离线，约 1.1GB", 1_133_000_000),
-    TRANSLATOR_LITE("translator_lite", "翻译模型 三元 QAT 1.25bit", "腾讯混元官方三元量化 + QAT（STQ1_0），仅 440MB，提速省内存", 461_860_800),
+    TRANSLATOR_LITE("translator_lite", "翻译模型 三元 QAT 1.25bit", "腾讯混元官方三元量化 + QAT（STQ1_0），仅 440MB，省内存（速度比 Q4 慢）", 461_860_800),
     ASSISTANT("assistant", "助教模型 Qwen3-4B", "总结、问答、术语提取，约 2.5GB（可选）", 2_497_000_000),
     ASSISTANT_LITE("assistant_lite", "助教模型 轻量 Qwen2.5-1.5B", "更省内存，约 1.1GB（可选）", 1_117_000_000),
 }

@@ -152,7 +152,7 @@ class LiveController(private val app: App) {
     private fun holdAssistantForSubtitles() {
         if (foregroundGateBroken) return
         val cpuBusy = finalPending.get() > 0 ||
-            (translatePending.get() > 0 && app.settings.value.llmMode == SettingsData.MODE_BUILTIN)
+            (translateQueue.pending() > 0 && app.settings.value.llmMode == SettingsData.MODE_BUILTIN)
         try {
             LlamaNative.holdForeground(if (cpuBusy) 10_000L else 0L)
         } catch (t: Throwable) {
@@ -162,8 +162,19 @@ class LiveController(private val app: App) {
         }
     }
 
+    /** 实时音源的采集回调：记账后非阻塞送进处理队列；队列满（处理跟不上）时丢帧并计数，日志里能看到。 */
+    private fun offerFrames(channel: Channel<FloatArray>, frames: FloatArray) {
+        lastAudioAt = SystemClock.elapsedRealtime()
+        capturedSamples.addAndGet(frames.size.toLong())
+        if (channel.trySend(frames).isFailure) {
+            notFedSamples.addAndGet(frames.size.toLong())
+            droppedSamples.addAndGet(frames.size.toLong())
+            droppedFrames.incrementAndGet()
+        }
+    }
+
     private fun refreshPendingQueue() {
-        val total = (finalPending.get() + translatePending.get()).coerceAtLeast(0)
+        val total = (finalPending.get() + translateQueue.pending()).coerceAtLeast(0)
         holdAssistantForSubtitles()
         if (_state.value.pendingQueue != total) {
             _state.update { if (it.pendingQueue == total) it else it.copy(pendingQueue = total) }
@@ -180,13 +191,31 @@ class LiveController(private val app: App) {
     @Volatile private var audioChannel: Channel<FloatArray>? = null
 
     private val finalChannel = Channel<PendingFinal>(Channel.UNLIMITED)
-    private val translateChannel = Channel<TranslateJob>(Channel.UNLIMITED)
+    /** 实时翻译排队：正在翻 1 句 + 最多等 1 句，多出来的合并或留到空闲时补译（见 TranslateQueue）。 */
+    private val translateQueue = TranslateQueue<TranslateJob>(
+        textOf = { it.text },
+        merge = { older, newer -> mergeTranslateJobs(older, newer) },
+    )
+    /** 有新翻译任务时叫醒翻译协程。 */
+    private val translateSignal = Channel<Unit>(Channel.CONFLATED)
     private val questionChannel = Channel<QuestionJob>(Channel.UNLIMITED)
     private val diarizeChannel = Channel<DiarizeJob>(Channel.UNLIMITED)
     private val draftChannel = Channel<DraftJob>(Channel.CONFLATED)
     private var workersStarted = false
     private val finalPending = AtomicInteger(0)
-    private val translatePending = AtomicInteger(0)
+    /** 本场翻译队列计数：跳过（留到补译）的句数、合并次数、补译完成句数、补译被实时句打断次数。 */
+    private val translateSkipped = AtomicInteger(0)
+    private val translateMerged = AtomicInteger(0)
+    private val backfillDone = AtomicInteger(0)
+    private val backfillInterrupted = AtomicInteger(0)
+    /** 翻译落后时暂停实时预览和草稿（把 CPU 留给翻译），队列清空后恢复。 */
+    @Volatile private var previewPausedForLag = false
+    private var lagPausedAt = 0L
+    private val lagLock = Any()
+    /** 最近一次 VAD 判定有人说话的时刻（elapsedRealtime）：补译要等安静下来再做。 */
+    @Volatile private var lastVoiceAt = 0L
+    /** 设备温控快照（会话开始时取一次，之后每 10 秒状态行刷新），见 DeviceThermal。 */
+    @Volatile private var thermalText = ""
     private val nextTempId = java.util.concurrent.atomic.AtomicLong(-1L)
     private val analysisMutex = Mutex()
     private val speakerMutex = Mutex()
@@ -215,6 +244,27 @@ class LiveController(private val app: App) {
     @Volatile private var lastSummaryAt = 0L
     @Volatile private var summaryIndex = 0
     @Volatile private var lastPartialText = ""
+    /** 本场采集回调送来的 16k 样本数；没送进 VAD 的（队列满丢掉的 + 暂停期间的）；其中丢掉的帧数和样本数。用来算积压和丢帧。 */
+    private val capturedSamples = java.util.concurrent.atomic.AtomicLong(0)
+    private val notFedSamples = java.util.concurrent.atomic.AtomicLong(0)
+    private val droppedSamples = java.util.concurrent.atomic.AtomicLong(0)
+    private val droppedFrames = java.util.concurrent.atomic.AtomicLong(0)
+    /** 已送进 VAD 的样本数（含没凑满一个窗口的部分），由音频线程更新。 */
+    @Volatile private var fedSamples = 0L
+    /** 正在跑的自动校对数，最终识别日志里用来看谁在抢 CPU。 */
+    private val correctInFlight = AtomicInteger(0)
+    @Volatile private var correctSkipLogged = false
+    /** 上一条上屏的原文：下一段带了上文音频时，用它把重复识别出来的词去掉。只在识别协程里读写。 */
+    private var lastFinalSrc = ""
+    /** 调试用的模拟麦克风场次：不调助教（课堂要点/自动问答/课后总结），结束后删掉这个课次。 */
+    @Volatile private var simulatedSession = false
+    private val debugBuild: Boolean by lazy {
+        app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+    }
+    /** 预览识别的成功/跳过次数（每 10 秒状态行打印后清零）和各原因上次计数/写日志的时刻。 */
+    private val previewStats = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val previewSkipLoggedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var lastPreviewCostMs = 0L
     private val askedQuestions = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val speakers = java.util.concurrent.CopyOnWriteArrayList<LiveSpeaker>()
     @Volatile private var glossaryText = ""
@@ -238,6 +288,15 @@ class LiveController(private val app: App) {
         val provisionalId: Long? = null,
         /** 测速用：分句结束时的挂钟毫秒；0 表示不测。 */
         val vadEndWallMs: Long = 0L,
+        /** 为什么在这里切句：停顿 / 长句切分 / 强制切分 / 各类兜底。 */
+        val reason: String = "停顿",
+        /** 估算的这段话最后一个样本被采集到的时刻（elapsedRealtime），用来算「说完→原文/译文上屏」。 */
+        val audioEndAt: Long = 0L,
+        /**
+         * [samples] 开头有多少样本是上一段（长句切分切下的那段）的结尾，只给识别当上下文用；
+         * 识别结果里属于这部分的词会和上一句的结尾对齐后去掉。
+         */
+        val contextSamples: Int = 0,
     )
     private data class TranslateJob(
         val sessionId: Long,
@@ -252,6 +311,10 @@ class LiveController(private val app: App) {
         val settings: SettingsData,
         val vadEndWallMs: Long = 0L,
         val asrDoneWallMs: Long = 0L,
+        /** 同 [PendingFinal.audioEndAt]。 */
+        val audioEndAt: Long = 0L,
+        /** 合并翻译时排在前面的句子：译文写在本句 [segmentId] 下，它们显示「与下句合并翻译」。 */
+        val mergedIds: List<Long> = emptyList(),
     )
     private data class QuestionJob(
         val localId: Long,
@@ -270,6 +333,8 @@ class LiveController(private val app: App) {
         courseId: Long?,
         projection: MediaProjection? = null,
         fileUri: android.net.Uri? = null,
+        /** 仅调试包：用这个 WAV 代替麦克风（见 DevBench.startSimulatedLive）。本场不调助教，结束后删掉课次。 */
+        simulatedMic: File? = null,
     ) {
         synchronized(sessionStartLock) {
             if (_state.value.running || _state.value.starting) return
@@ -285,6 +350,7 @@ class LiveController(private val app: App) {
         }
         startWorkers()
         val settings = app.settings.value
+        simulatedSession = simulatedMic != null
         latProbe = settings.latencyProbe
         this.courseId = courseId
         sourceLangPref = settings.sourceLang
@@ -296,8 +362,24 @@ class LiveController(private val app: App) {
                 "mode=${settings.llmMode}/${settings.modelVariant} asrThreads=${settings.asrThreads} llmThreads=${settings.llmThreads} " +
                 "pause=${settings.pauseMs} noise=${settings.noiseSuppression} ctx=${settings.translationContext} " +
                 "draft=${settings.draftTranslate} diar=${settings.diarization} " +
-                "sense=${app.models.senseVoiceModel().length() / 1_048_576}MB",
+                "correct=${settings.autoCorrect} assistant=${settings.assistantEnabled}/${settings.analysisMode} " +
+                "autoQ=${settings.autoQuestion} autoTerms=${settings.autoTerms} keepAudio=${settings.keepAudio} " +
+                "gpu=${settings.useGpu} calibratedFloor=${"%.4f".format(settings.calibratedNoiseFloor)} " +
+                "latProbe=${settings.latencyProbe} " +
+                "sense=${app.models.senseVoiceModel().length() / 1_048_576}MB " +
+                DeviceThermal.snapshot(app).also { thermalText = it },
         )
+        // 上一场没补完的译文留给课后「补译」（数据库里译文是空的，恢复/打开课次时能补）。
+        val oldBackfill = translateQueue.removeBackfill { true }
+        if (oldBackfill.isNotEmpty()) {
+            AppLog.d("Live", "上一场还有${oldBackfill.size}句没补译，留给课后「补译」")
+        }
+        translateSkipped.set(0)
+        translateMerged.set(0)
+        backfillDone.set(0)
+        backfillInterrupted.set(0)
+        lastVoiceAt = 0L
+        maybeResumePreview(force = true)
         speakers.clear()
         segmentIndex = 0
         lastPartialAt = 0
@@ -313,6 +395,16 @@ class LiveController(private val app: App) {
         draftSuppressed = false
         emptyFinals = 0
         silenceWarned = false
+        capturedSamples.set(0)
+        notFedSamples.set(0)
+        droppedSamples.set(0)
+        droppedFrames.set(0)
+        fedSamples = 0L
+        correctSkipLogged = false
+        lastFinalSrc = ""
+        previewStats.clear()
+        previewSkipLoggedAt.clear()
+        lastPreviewCostMs = 0L
         lastAudioAt = SystemClock.elapsedRealtime()
         // 新会话开始：中止上一场可能还在跑的翻译/助教生成，避免占用模型锁和 CPU。
         app.llm.cancelTranslation()
@@ -358,9 +450,15 @@ class LiveController(private val app: App) {
                 localChannel = channel
                 audioChannel = channel
                 val cap = when (source) {
-                    LiveSource.MIC -> MicCapture(
+                    LiveSource.MIC -> if (simulatedMic != null) {
+                        com.localinterpreter.tablet.audio.SimulatedMicCapture(
+                            simulatedMic,
+                            { frames -> offerFrames(channel, frames) },
+                            { message -> AppLog.e("Bench", message) },
+                        )
+                    } else MicCapture(
                         context,
-                        { frames -> lastAudioAt = SystemClock.elapsedRealtime(); channel.trySend(frames) },
+                        { frames -> offerFrames(channel, frames) },
                         { message ->
                             scope.launch {
                                 if (token != startToken) return@launch
@@ -373,7 +471,7 @@ class LiveController(private val app: App) {
                         val p = projection ?: throw RuntimeException("没有屏幕录制授权")
                         SystemAudioCapture(
                             context, p,
-                            { frames -> lastAudioAt = SystemClock.elapsedRealtime(); channel.trySend(frames) },
+                            { frames -> offerFrames(channel, frames) },
                             {
                                 scope.launch {
                                     if (token != startToken) return@launch
@@ -433,7 +531,7 @@ class LiveController(private val app: App) {
                                     val deadline = SystemClock.elapsedRealtime() + 30L * 60_000
                                     while (token == startToken && _state.value.running &&
                                         !_state.value.stopping &&
-                                        (finalPending.get() > 0 || translatePending.get() > 0) &&
+                                        (finalPending.get() > 0 || translateQueue.pending() > 0) &&
                                         SystemClock.elapsedRealtime() < deadline
                                     ) {
                                         delay(200)
@@ -454,7 +552,7 @@ class LiveController(private val app: App) {
                 localCap = cap
                 capture = cap
                 cap.start()
-                if (source == LiveSource.MIC) {
+                if (source == LiveSource.MIC && simulatedMic == null) {
                     // 蓝牙/有线麦克风切换后，AudioRecord 不会自动跟着换设备：重建采集，避免静音继续录。
                     routeMonitor?.stop()
                     routeMonitor = com.localinterpreter.tablet.audio.AudioRouteMonitor(context) { reason ->
@@ -483,7 +581,7 @@ class LiveController(private val app: App) {
                     }
                     throw kotlinx.coroutines.CancellationException("start cancelled")
                 }
-                app.llm.warmUpTranslator(glossaryText)
+                app.llm.warmUpTranslator()
                 sessionJob = scope.launch {
                     try {
                         processAudio(
@@ -581,6 +679,38 @@ class LiveController(private val app: App) {
         fun subListFrom(from: Int): FloatArray = data.copyOfRange(from, size)
     }
 
+    /** 固定容量的音频环形缓冲，按绝对样本号（从本场第一个送进 VAD 的样本算起）取片段。 */
+    private class AudioRing(private val capacity: Int) {
+        private val data = FloatArray(capacity)
+        var total = 0L
+            private set
+
+        fun append(src: FloatArray, len: Int) {
+            var copied = 0
+            while (copied < len) {
+                val pos = ((total + copied) % capacity).toInt()
+                val n = minOf(len - copied, capacity - pos)
+                System.arraycopy(src, copied, data, pos, n)
+                copied += n
+            }
+            total += len
+        }
+
+        /** 取 [from, to) 这段样本；超出缓冲（太早或还没到）的部分自动截掉。 */
+        fun copy(from: Long, to: Long): FloatArray {
+            val start = maxOf(from, total - capacity, 0L)
+            val end = minOf(to, total)
+            if (end <= start) return FloatArray(0)
+            val n = (end - start).toInt()
+            val out = FloatArray(n)
+            val pos = (start % capacity).toInt()
+            val first = minOf(n, capacity - pos)
+            System.arraycopy(data, pos, out, 0, first)
+            if (first < n) System.arraycopy(data, 0, out, first, n - first)
+            return out
+        }
+    }
+
     private suspend fun processAudio(
         sessionId: Long,
         segmenter: VadSegmenter,
@@ -598,39 +728,165 @@ class LiveController(private val app: App) {
         var windowCount = 0L
         val current = FloatBuf(16000 * 14)
         val preRollSamples = 16000 / 2 // 0.5 秒前导缓冲，保证开口首字不丢失
+        // 和送进 VAD 完全相同的最近 20 秒音频，按绝对样本号（= 已送进 VAD 的样本数）取片段。
+        // 长句切分、预览和兜底提交都从这里取音频，和 sherpa VAD 吐出的段是同一套坐标，便于去重。
+        val ring = AudioRing(16000 * 20)
+        // 每个 VAD 窗口（512 样本 = 32ms）的电平，按绝对窗口号循环存放，长句切分时用来找停顿。
+        val levels = FloatArray(LEVEL_HISTORY)
+        // 已经送去最终识别的音频末尾（绝对样本号）。sherpa 之后吐出的段只取这之后的部分，避免同一段话识别两遍。
+        var committedUpTo = 0L
+        // 本句起点（绝对样本号）：VAD 从「没人说话」变成「在说话」时取当前位置往前 0.5 秒（sherpa 判定说话
+        // 要先听到 minSpeech≈0.3 秒人声，段起点也比判定时刻早约 0.4 秒）；-1 = 当前不在说话。
+        var uttStart = -1L
+        var wasSpeech = false
         var wasPaused = false
         var lastSafetyAt = 0L
         var pausedAtWall = 0L
         var pausedTotalMs = 0L
         var quietWindows = 0L
+        var droppedLogged = 0L
         // 自适应底噪基线（EMA）：若用户做过 2 秒环境测噪校准，直接以实测值作为初始基线，第 0 秒即精准抑噪。
         val calibrated = app.settings.value.calibratedNoiseFloor
         var noiseFloor = if (!fileMode && calibrated in 0.0005f..0.03f) calibrated else 0.002f
         var speechWindowsInBuf = 0
         var nonSpeechRun = 0
-        var lastPartialSampleSize = 0
+        var lastPartialFed = 0L
         // 跨 drainSegments 保留 <0.4s 的短片段，等待下一句合并；静音超过 2s 或暂停/结束时自动刷出。
         var carry: FloatArray? = null
         var carryStart = 0L
         var carrySinceMs = 0L
+        // 上一次长句切分的切点：紧接着它的下一段送识别时，前面带上 0.6 秒上文，切口处的词才认得出来。
+        var splitCutAt = -1L
         bufferEpoch++
 
+        fun fed(): Long = windowCount * window
+
         fun timeOffset(): Double = if (wallClockSource) pausedTotalMs / 1000.0 else 0.0
+
+        /** 采集到了、还没送进 VAD 的音频（毫秒）。文件转写是全速喂入，没有积压的概念。 */
+        fun backlogMs(): Long = if (fileMode) 0L
+        else (capturedSamples.get() - notFedSamples.get() - fedSamples).coerceAtLeast(0L) / 16
+
+        /** 从 [endSample] 那个样本被采集到现在，又进来了多少样本（含积压）：用来算「说完→切句」。 */
+        fun samplesSince(endSample: Long): Long {
+            val newest = if (fileMode) fedSamples else capturedSamples.get() - notFedSamples.get()
+            return (newest - endSample).coerceAtLeast(0L)
+        }
+
+        fun levelAt(windowIndex: Long): Float =
+            if (windowIndex < 0) 0f else levels[(windowIndex % LEVEL_HISTORY).toInt()]
 
         fun clearCurrent() {
             current.clear()
             speechWindowsInBuf = 0
             nonSpeechRun = 0
-            lastPartialSampleSize = 0
+            lastPartialFed = 0L
             bufferEpoch++
         }
 
-        suspend fun drainSegments(flushCarry: Boolean = false): Int {
+        /** 切句后 current 只留切点之后的音频（说话还在继续），预览从新的一句重新开始。 */
+        fun rebaseCurrent(keepSamples: Int) {
+            current.trimToTail(keepSamples.coerceAtLeast(0))
+            speechWindowsInBuf = 0
+            nonSpeechRun = 0
+            lastPartialFed = 0L
+            bufferEpoch++
+        }
+
+        /**
+         * 把一段音频送去最终识别。有预览文字时先把预览提升成正式字幕行，最终识别完成后再原地替换，
+         * 这样慢设备上不必等最终识别才看到文字。[reason] 写进日志：停顿 / 长句切分 / 强制切分 / 各类兜底。
+         */
+        fun enqueueFinal(startSample: Long, samples: FloatArray, fallback: String, reason: String, extra: String = ""): Boolean {
+            val t0 = startSample / 16000.0 + timeOffset()
+            val t1 = t0 + samples.size / 16000.0
+            val endSample = startSample + samples.size
+            // 紧跟在长句切分后面的一段：切口两边的词各只剩半截上下文（实测 both sides 被认成 both. / S better），
+            // 前面接上上一段最后 0.6 秒一起识别，识别完再把重复的词对齐去掉。
+            var context = FloatArray(0)
+            if (splitCutAt > 0L && startSample == splitCutAt && samples.isNotEmpty()) {
+                context = ring.copy(splitCutAt - SPLIT_CONTEXT_SAMPLES, splitCutAt)
+            }
+            splitCutAt = -1L
+            val provisionalId = if (fallback.isNotBlank()) {
+                val pid = nextTempId.decrementAndGet()
+                _state.update { st ->
+                    if (st.sessionId != sessionId) st
+                    else {
+                        val samePartial = st.partialSrc == fallback
+                        // 把已经算好的草稿译文一起带进正式行，先给用户一个译稿，最终译文到达后替换。
+                        val draftTgt = if (samePartial) st.partialTgt else ""
+                        st.copy(
+                            segments = st.segments + LiveSegment(
+                                id = pid, t0 = t0, t1 = t1, srcLang = "", src = fallback,
+                                tgt = draftTgt, draftTgt = draftTgt.isNotBlank(),
+                            ),
+                            partialSrc = if (samePartial) "" else st.partialSrc,
+                            partialTgt = if (samePartial) "" else st.partialTgt,
+                            partialDraft = if (samePartial) false else st.partialDraft,
+                        )
+                    }
+                }
+                pid
+            } else null
+            finalPending.incrementAndGet()
+            refreshPendingQueue()
+            AppLog.d(
+                "Live",
+                "分句[$reason] start=${"%.2f".format(t0)}s len=${"%.2f".format(samples.size / 16000.0)}s " +
+                    "说完→切句=${samplesSince(endSample) / 16}ms 积压=${backlogMs()}ms fallback=${fallback.length}字" +
+                    (if (context.isNotEmpty()) " 前接上文=${context.size / 16}ms" else "") + extra,
+            )
+            return try {
+                finalChannel.trySend(
+                    PendingFinal(
+                        sessionId, if (context.isEmpty()) samples else context + samples, t0, t1, SystemClock.elapsedRealtime(),
+                        fallback, sourceLangPref, targetLangPref, glossaryText, sessionCourse,
+                        provisionalId,
+                        if (latProbe) System.currentTimeMillis() else 0L,
+                        reason = reason,
+                        audioEndAt = SystemClock.elapsedRealtime() - samplesSince(endSample) / 16,
+                        contextSamples = context.size,
+                    )
+                ).getOrThrow()
+                true
+            } catch (t: Throwable) {
+                finalPending.decrementAndGet()
+                refreshPendingQueue()
+                if (provisionalId != null) {
+                    _state.update { st ->
+                        st.copy(segments = st.segments.filterNot { it.id == provisionalId })
+                    }
+                }
+                AppLog.e("Live", "分句入队失败 reason=$reason", t)
+                false
+            }
+        }
+
+        fun drainSegments(flushCarry: Boolean = false): Int {
             val batch = mutableListOf<VadChunk>()
+            val trimmedMs = mutableMapOf<VadChunk, Long>()
             val np = noiseProfile()
             val minSegRms = if (fileMode) 0.0012f else max(np.segFloor, noiseFloor * np.segMult)
             while (true) {
-                val seg = segmenter.nextSegment() ?: break
+                var seg = segmenter.nextSegment() ?: break
+                val segEnd = seg.startSamples + seg.samples.size
+                // 长句切分已经把这段（或它的前半段）送去识别了：整段都送过就丢掉，只送过一部分就只留后面没送的。
+                if (segEnd <= committedUpTo) {
+                    AppLog.d(
+                        "Live",
+                        "VAD 段已在长句切分里识别过，跳过 start=${"%.2f".format(seg.startSamples / 16000.0)}s " +
+                            "len=${"%.2f".format(seg.samples.size / 16000.0)}s",
+                    )
+                    continue
+                }
+                var cutAway = 0L
+                if (seg.startSamples < committedUpTo) {
+                    val skip = (committedUpTo - seg.startSamples).toInt()
+                    cutAway = skip / 16L
+                    seg = VadChunk(committedUpTo, seg.samples.copyOfRange(skip, seg.samples.size))
+                }
+                committedUpTo = max(committedUpTo, segEnd)
                 // 实时模式下二次声学校验：过滤 VAD 误切出的微弱底噪/敲击/气息声。
                 if (!fileMode) {
                     val segRms = rms(seg.samples)
@@ -653,6 +909,7 @@ class LiveController(private val app: App) {
                     continue
                 }
                 batch += merged
+                if (cutAway > 0) trimmedMs[merged] = cutAway
                 carry = null
                 carrySinceMs = 0L
             }
@@ -673,81 +930,152 @@ class LiveController(private val app: App) {
             // 预览文本只对应最近几秒；一次 flush 出多句时归给最后一句，避免塞进第一句。
             val preview = lastPartialText
             lastPartialText = ""
-            val offset = timeOffset()
-            val curSourceLang = sourceLangPref
-            val curTargetLang = targetLangPref
-            val curGlossary = glossaryText
             batch.forEachIndexed { index, seg ->
-                val t0 = seg.startSamples / 16000.0 + offset
-                val t1 = t0 + seg.samples.size / 16000.0
                 val fallback = if (index == batch.lastIndex) preview else ""
-                // VAD 切句时先把预览提升成正式字幕行，最终 ASR 完成后再原地替换，
-                // 这样慢设备上不必等最终识别才看到文字。
-                val provisionalId = if (fallback.isNotBlank()) {
-                    val pid = nextTempId.decrementAndGet()
-                    _state.update { st ->
-                        if (st.sessionId != sessionId) st
-                        else {
-                            val samePartial = st.partialSrc == fallback
-                            // 把已经算好的草稿译文一起带进正式行，先给用户一个译稿，最终译文到达后替换。
-                            val draftTgt = if (samePartial) st.partialTgt else ""
-                            st.copy(
-                                segments = st.segments + LiveSegment(
-                                    id = pid, t0 = t0, t1 = t1, srcLang = "", src = fallback,
-                                    tgt = draftTgt, draftTgt = draftTgt.isNotBlank(),
-                                ),
-                                partialSrc = if (samePartial) "" else st.partialSrc,
-                                partialTgt = if (samePartial) "" else st.partialTgt,
-                                partialDraft = if (samePartial) false else st.partialDraft,
-                            )
-                        }
-                    }
-                    pid
-                } else null
-                finalPending.incrementAndGet()
-                refreshPendingQueue()
-                AppLog.d("Live", "VAD 分句 start=${"%.2f".format(t0)}s len=${seg.samples.size / 16000.0}s fallback=${fallback.length}字")
-                try {
-                    finalChannel.send(
-                        PendingFinal(
-                            sessionId, seg.samples, t0, t1, SystemClock.elapsedRealtime(),
-                            fallback, curSourceLang, curTargetLang, curGlossary, sessionCourse,
-                            provisionalId,
-                            if (latProbe) System.currentTimeMillis() else 0L,
-                        )
-                    )
-                } catch (t: Throwable) {
-                    finalPending.decrementAndGet()
-                    refreshPendingQueue()
-                    if (provisionalId != null) {
-                        _state.update { st ->
-                            st.copy(segments = st.segments.filterNot { it.id == provisionalId })
-                        }
-                    }
-                    AppLog.e("Live", "分句入队失败", t)
-                }
+                val cut = trimmedMs[seg]
+                enqueueFinal(
+                    seg.startSamples, seg.samples, fallback, "停顿",
+                    if (cut != null) " 前面${cut}ms已在长句切分里识别" else "",
+                )
             }
             return batch.size
         }
 
         /**
+         * 连续说话（或一直有背景声）时 sherpa VAD 等不到 400ms 静音就不切句，maxSpeech 对没有停顿的语音也不强切，
+         * 2026-12-09 平板实测出过 28 秒一段，要等整段说完才出原文。这里自己加上限：
+         * - 本句超过 5 秒后，遇到 ≥192ms 的停顿就切；超过 6.5 秒后 ≥128ms 的停顿也切；
+         * - 超过 8 秒还没有停顿，就在最近 1 秒里最长（一样长取更安静）的安静段切，所以说完→切句不超过约 1 秒。
+         * 切点不放在安静段正中，而是放在段里 3 个窗口平均电平最低处：安静段常常连着下一个词开头的
+         * 清擦音（s/f/sh 的电平很低），切在正中会把 both sides 切成 both si|des。
+         * 词中间的塞音闭塞（t/k/d，或 exam 里的 k-s）有 50–150ms，所以刚过 5 秒时要求更长的停顿。
+         */
+        fun maybeSplitLong(isSpeechNow: Boolean): Boolean {
+            if (fileMode || !isSpeechNow || uttStart < 0) return false
+            val now = fed()
+            val pieceStart = max(uttStart, committedUpTo)
+            val len = now - pieceStart
+            if (len < SPLIT_SOFT_SAMPLES) return false
+            val last = windowCount - 1
+            val firstWindow = pieceStart / window + 1
+            // 最近 2 秒（不早于本句起点）的电平中位数，代表这个人正常说话的音量。
+            val recent = (max(last - 62, firstWindow)..last).map { levelAt(it) }.sorted()
+            val median = recent[recent.size / 2]
+            // 「安静」= 低于正常说话音量的 35%，或接近底噪（有背景音乐时停顿也只能降到底噪附近）。
+            val quiet = max(median * 0.35f, noiseFloor * 1.3f)
+
+            /** [from, to] 里 3 个窗口平均电平最低的那个窗口的正中，作为切点（样本序号）。 */
+            fun quietestCut(from: Long, to: Long): Long {
+                var best = to
+                var bestAvg = Float.MAX_VALUE
+                for (w in from..to) {
+                    val next = if (w + 1 <= last) levelAt(w + 1) else levelAt(w)
+                    val avg = (levelAt(w - 1) + levelAt(w) + next) / 3f
+                    if (avg < bestAvg) {
+                        bestAvg = avg
+                        best = w
+                    }
+                }
+                return best * window + window / 2
+            }
+
+            var run = 0
+            while (run < 40 && last - run >= firstWindow && levelAt(last - run) < quiet) run++
+            val needRun = if (len >= SPLIT_RELAX_SAMPLES) PAUSE_RELAXED_WINDOWS else PAUSE_MIN_WINDOWS
+            var cut = -1L
+            var reason = ""
+            var pauseMs = 0L
+            if (run >= needRun) {
+                cut = quietestCut(last - run + 1, last)
+                pauseMs = run * window / 16L
+                reason = "长句切分"
+            } else if (len >= SPLIT_HARD_SAMPLES) {
+                // 最近 1 秒里（前一段至少留 1 秒）找最长的连续安静段，一样长取平均更安静的。
+                val from = max(last - HARD_SEARCH_WINDOWS + 1, firstWindow + 31)
+                var bestStart = -1L
+                var bestRun = 0
+                var bestMean = Float.MAX_VALUE
+                var curStart = -1L
+                var cur = 0
+                var curSum = 0f
+                for (w in from..last) {
+                    val l = levelAt(w)
+                    if (l < quiet) {
+                        if (cur == 0) {
+                            curStart = w
+                            curSum = 0f
+                        }
+                        cur++
+                        curSum += l
+                        val mean = curSum / cur
+                        if (cur > bestRun || (cur == bestRun && mean < bestMean)) {
+                            bestRun = cur
+                            bestStart = curStart
+                            bestMean = mean
+                        }
+                    } else {
+                        cur = 0
+                    }
+                }
+                cut = if (bestRun >= 2) {
+                    pauseMs = bestRun * window / 16L
+                    quietestCut(bestStart, bestStart + bestRun - 1)
+                } else {
+                    // 一个像样的安静段都没有：切在最近 1 秒里最安静的 3 个窗口处。
+                    quietestCut(from + 1, last - 1)
+                }
+                reason = "强制切分"
+            }
+            // 切出来的前一段至少 1 秒，避免切出只剩半个词的碎片。
+            if (cut < pieceStart + 16000) return false
+            var piece = ring.copy(pieceStart, cut)
+            var startSample = pieceStart
+            carry?.let { c ->
+                // 有等着并句的短碎片（<0.4 秒）就接在前面一起识别。
+                piece = c + piece
+                startSample = carryStart
+                carry = null
+                carrySinceMs = 0L
+            }
+            val preview = lastPartialText
+            lastPartialText = ""
+            committedUpTo = cut
+            enqueueFinal(
+                startSample, piece, preview, reason,
+                " 本句已说=${len / 16}ms 停顿=${pauseMs}ms 安静线=${"%.4f".format(quiet)} " +
+                    "说话中位=${"%.4f".format(median)} 底噪=${"%.4f".format(noiseFloor)}",
+            )
+            splitCutAt = cut
+            rebaseCurrent((now - cut).toInt())
+            draftGeneration++
+            return true
+        }
+
+        /**
          * VAD 在嘈杂/远场音频上可能一直不触发分句，导致文字只停留在预览行里被下一段顶掉。
-         * 这里把当前缓冲强制送入最终识别，但严格校验缓冲内确实存在足够人声活动与信噪比，
+         * 这里把当前缓冲强制送入最终识别，但严格校验缓冲内确实存在足够人声活动，
          * 彻底杜绝无人说话时底噪每 6 秒触发一次兜底识别与幻觉字幕。
          */
         fun commitCurrent(reason: String): Boolean {
             if (!fileMode && speechWindowsInBuf < MIN_SPEECH_WINDOWS) return false
             val preview = lastPartialText
-            val available = current.toFloatArray()
-            val maxLen = 16000 * 14
-            val samples = if (available.size > maxLen) {
-                available.copyOfRange(available.size - maxLen, available.size)
-            } else available
+            val end = fed()
+            // 只取还没送去识别的部分（长句切分/上一段已经送过的不再重复）。
+            val start = maxOf(committedUpTo, end - current.size, end - 16000L * 14)
+            val samples = ring.copy(start, end)
             if (samples.size < 8000) return false
             val energy = rms(samples)
             val np = noiseProfile()
-            val minCommitEnergy = if (fileMode) 0.0015f else max(np.partialFloor, noiseFloor * np.partialMult)
-            if (energy < minCommitEnergy) return false
+            // 能走到这里说明缓冲里 VAD 已经数到足够的人声窗口，只用绝对门槛，不再乘底噪倍数：
+            // 背景声大时「底噪×倍数」会高过真实人声，兜底永远提交不了（2026-12-09 平板日志）。
+            val minCommitEnergy = if (fileMode) 0.0015f else np.partialFloor
+            if (energy < minCommitEnergy) {
+                notePreviewSkip(
+                    "兜底能量不足", log = true,
+                    detail = "$reason energy=${"%.4f".format(energy)} 门槛=${"%.4f".format(minCommitEnergy)} 底噪=${"%.4f".format(noiseFloor)}",
+                )
+                return false
+            }
             // 噪声环境下识别会反复产生同一句幻觉，和最近字幕相同就丢弃，避免刷屏。
             val key = preview.filter { it.isLetterOrDigit() }
             if (key.length >= 2 &&
@@ -761,31 +1089,13 @@ class LiveController(private val app: App) {
                 }
                 return false
             }
-            val t1 = windowCount * window.toDouble() / 16000.0 + timeOffset()
-            val t0 = (t1 - samples.size / 16000.0).coerceAtLeast(0.0)
             lastPartialText = ""
-            finalPending.incrementAndGet()
-            refreshPendingQueue()
-            AppLog.d(
-                "Live",
-                "$reason start=${"%.2f".format(t0)}s len=${samples.size / 16000.0}s energy=${"%.4f".format(energy)} " +
-                    "floor=${"%.4f".format(noiseFloor)} speechWin=$speechWindowsInBuf preview=${preview.length}字"
+            val ok = enqueueFinal(
+                start, samples, preview, reason,
+                " energy=${"%.4f".format(energy)} floor=${"%.4f".format(noiseFloor)} speechWin=$speechWindowsInBuf",
             )
-            try {
-                finalChannel.trySend(
-                    PendingFinal(
-                        sessionId, samples, t0, t1, SystemClock.elapsedRealtime(),
-                        preview, sourceLangPref, targetLangPref, glossaryText, sessionCourse,
-                        null,
-                        if (latProbe) System.currentTimeMillis() else 0L,
-                    )
-                ).getOrThrow()
-            } catch (t: Throwable) {
-                finalPending.decrementAndGet()
-                refreshPendingQueue()
-                AppLog.e("Live", "兜底提交失败", t)
-                return false
-            }
+            if (!ok) return false
+            committedUpTo = max(committedUpTo, end)
             clearCurrent()
             draftGeneration++
             return true
@@ -809,9 +1119,13 @@ class LiveController(private val app: App) {
                         val emitted = drainSegments(flushCarry = true)
                         if (emitted == 0) commitCurrent("暂停兜底")
                         clearCurrent()
+                        uttStart = -1L
+                        wasSpeech = false
                         pausedAtWall = SystemClock.elapsedRealtime()
                         _state.update { it.copy(speaking = false) }
                     }
+                    // 暂停期间采集的音频不送 VAD，也不算积压。
+                    notFedSamples.addAndGet(frames.size.toLong())
                     continue
                 }
                 if (wasPaused && pausedAtWall > 0) {
@@ -828,10 +1142,20 @@ class LiveController(private val app: App) {
                     offset += n
                     if (filled == window) {
                         segmenter.accept(chunk.copyOf())
+                        ring.append(chunk, window)
                         filled = 0
                         windowCount++
+                        fedSamples = windowCount * window
                         val level = rms(chunk)
+                        levels[((windowCount - 1) % LEVEL_HISTORY).toInt()] = level
                         val isSpeechNow = segmenter.isSpeech()
+                        if (isSpeechNow) lastVoiceAt = SystemClock.elapsedRealtime()
+                        if (isSpeechNow && !wasSpeech) {
+                            uttStart = max(fed() - preRollSamples, committedUpTo)
+                        } else if (!isSpeechNow) {
+                            uttStart = -1L
+                        }
+                        wasSpeech = isSpeechNow
 
                         // 动态估计环境底噪基线：只在非说话帧更新，快速适应安静、慢速跟踪稳态风扇/空调底噪。
                         if (!fileMode && !isSpeechNow && level > 0.0002f) {
@@ -842,7 +1166,10 @@ class LiveController(private val app: App) {
                             }.coerceIn(0.0012f, 0.03f)
                         }
                         val np = noiseProfile()
-                        val speechEnergyGate = if (fileMode) 0.0012f else max(np.speechFloor, noiseFloor * np.speechMult)
+                        // 数人声窗口用「底噪×倍数」，但最多要求高出底噪 1.5 倍：有背景声时底噪估到 0.01 以上，
+                        // 强力抗噪的 2.6 倍会高过正常说话音量，人声窗口一直数不够，预览和兜底都不触发。
+                        val speechEnergyGate = if (fileMode) 0.0012f
+                        else max(np.speechFloor, minOf(noiseFloor * np.speechMult, noiseFloor * SPEECH_GATE_MAX_SNR))
 
                         if (isSpeechNow) {
                             nonSpeechRun = 0
@@ -879,6 +1206,8 @@ class LiveController(private val app: App) {
                         if (emitted > 0) {
                             clearCurrent()
                             draftGeneration++
+                        } else if (maybeSplitLong(isSpeechNow)) {
+                            // 已在长句切分里送去识别并重置了预览。
                         } else if (speechWindowsInBuf >= MIN_SPEECH_WINDOWS &&
                             lastPartialText.isNotBlank() &&
                             SystemClock.elapsedRealtime() - lastSafetyAt > 2000 &&
@@ -932,21 +1261,47 @@ class LiveController(private val app: App) {
                             }
                         }
                         if (windowCount % 320 == 0L) {
+                            // 每 ~10 秒一行状态：电平、门槛、这 10 秒里预览成功/跳过的次数、当前这句已经说了多久、积压。
+                            val utt = if (uttStart >= 0) (fed() - max(uttStart, committedUpTo)) / 16 else 0L
+                            val idleGate = max(np.partialFloor, noiseFloor * np.partialMult)
+                            val stats = previewStats.entries.sortedBy { it.key }
+                                .joinToString(" ") { "${it.key}=${it.value}" }.ifEmpty { "无" }
+                            previewStats.clear()
                             AppLog.d(
                                 "Live",
-                                "音频电平 rms=${"%.4f".format(level)} floor=${"%.4f".format(noiseFloor)} speech=$isSpeechNow windows=$windowCount",
+                                "音频电平 rms=${"%.4f".format(level)} floor=${"%.4f".format(noiseFloor)} speech=$isSpeechNow " +
+                                    "语音门槛=${"%.4f".format(speechEnergyGate)} 预览门槛=${"%.4f".format(np.partialFloor)}" +
+                                    "(没人说话时${"%.4f".format(idleGate)}) 人声窗口=$speechWindowsInBuf 本句=${utt}ms " +
+                                    "预览[$stats] 积压=${backlogMs()}ms windows=$windowCount " +
+                                    "翻译[${translateStatusText()}] $thermalText",
                             )
+                            scope.launch(Dispatchers.IO) {
+                                thermalText = DeviceThermal.snapshot(app) + " " + DeviceThermal.threadText(LlamaNative.activeTid)
+                            }
+                            val dropped = droppedFrames.get()
+                            if (dropped > droppedLogged) {
+                                AppLog.d(
+                                    "Live",
+                                    "采集丢帧 新增${dropped - droppedLogged}帧 累计${droppedSamples.get() / 16}ms（处理跟不上，音频队列满）",
+                                )
+                                droppedLogged = dropped
+                            }
                         }
                         // 文件转写全速喂入，实时预览会严重滞后且抢 CPU，直接专注最终识别。
-                        if (!fileMode && isSpeechNow && speechWindowsInBuf >= MIN_PARTIAL_SPEECH_WINDOWS) {
-                            if (current.size - lastPartialSampleSize >= 7200 &&
-                                maybePartial(current, noiseFloor)
-                            ) {
-                                lastPartialSampleSize = current.size
+                        if (!fileMode && isSpeechNow) {
+                            if (speechWindowsInBuf < MIN_PARTIAL_SPEECH_WINDOWS) {
+                                notePreviewSkip("人声窗口不足")
+                            } else if (fed() - lastPartialFed >= 7200) {
+                                val from = max(if (uttStart >= 0) uttStart else fed() - current.size, committedUpTo)
+                                val end = fed()
+                                if (maybePartial({ maxSamples -> ring.copy(max(from, end - maxSamples), end) }, (end - from).toInt(), noiseFloor)) {
+                                    lastPartialFed = end
+                                }
                             }
                         }
                     }
                 }
+                fedSamples = windowCount * window + filled
             }
             runCatching { segmenter.flush() }
             val emitted = drainSegments(flushCarry = true)
@@ -972,26 +1327,71 @@ class LiveController(private val app: App) {
         return m
     }
 
-    private fun maybePartial(current: FloatBuf, noiseFloor: Float): Boolean {
+    /**
+     * 记一次预览没跑的原因（每个原因每 0.5 秒最多计一次，状态行里按次数打印）；[log] 的原因 3 秒内最多写一行日志，
+     * 以前这些情况都静默返回，日志里只看到预览突然停了。
+     */
+    private fun notePreviewSkip(reason: String, log: Boolean = false, detail: String = "") {
+        val now = SystemClock.elapsedRealtime()
+        val countKey = "#$reason"
+        val lastCount = previewSkipLoggedAt[countKey] ?: 0L
+        if (now - lastCount >= 500L) {
+            previewSkipLoggedAt[countKey] = now
+            previewStats.merge(reason, 1) { a, b -> a + b }
+        }
+        if (log) {
+            val lastLog = previewSkipLoggedAt[reason] ?: 0L
+            if (now - lastLog >= 3000L) {
+                previewSkipLoggedAt[reason] = now
+                AppLog.d("Live", "预览跳过 原因=$reason $detail".trimEnd())
+            }
+        }
+    }
+
+    /**
+     * 本句（从句首到现在，最多 8 秒）跑一次预览识别，屏幕上整句逐步变长；慢设备只取最近 3 秒。
+     * [samplesFor] 按最大样本数取音频，[utteranceSamples] 是本句到现在的长度。
+     */
+    private fun maybePartial(samplesFor: (Int) -> FloatArray, utteranceSamples: Int, noiseFloor: Float): Boolean {
         val settings = app.settings.value
         val now = SystemClock.elapsedRealtime()
-        if (current.size < 16000 * 0.65) return false
+        if (utteranceSamples < 16000 * 0.65) return false
         val slowAsr = _state.value.lastAsrMs > 1200
-        val interval = if (slowAsr) 1600 else 850
+        // 整句预览随句子变长会变慢：上一次预览花得多就把间隔拉开，别让预览占满 CPU。
+        val interval = max(if (slowAsr) 1600L else 850L, lastPreviewCostMs * 5 / 2)
         if (now - lastPartialAt < interval) return false
-        if (finalPending.get() > 0) return false
-        if (slowAsr && (translatePending.get() > 0 || backgroundTasks.get() > 0)) return false
-        if (partialInFlight) return false
+        if (finalPending.get() > 0) {
+            notePreviewSkip("最终识别排队", log = true, detail = "pending=${finalPending.get()}")
+            return false
+        }
+        if (previewPausedForLag) {
+            notePreviewSkip("翻译落后")
+            return false
+        }
+        if (slowAsr && (translateQueue.pending() > 0 || backgroundTasks.get() > 0)) {
+            notePreviewSkip("慢设备让路", log = true, detail = "lastAsr=${_state.value.lastAsrMs}ms")
+            return false
+        }
+        if (partialInFlight) {
+            notePreviewSkip("上一次预览还在跑")
+            return false
+        }
         val sid = _state.value.sessionId ?: return false
         if (!_state.value.running || _state.value.paused) return false
-        // 预览只取最近 4 秒（慢设备 3 秒）：SenseVoice 自注意力与时长呈超线性关系，
-        // 缩短预览窗可提速 ~45%，同时减少占用 ASR 锁时间，让最终分句识别零等待。
-        val partialWindow = if (slowAsr) 16000 * 3 else 16000 * 4
-        val samples = if (current.size > partialWindow) current.subListFrom(current.size - partialWindow) else current.toFloatArray()
+        val maxSamples = if (slowAsr) 16000 * 3 else PREVIEW_MAX_SAMPLES
+        val samples = samplesFor(maxSamples)
         val energy = rms(samples)
         val np = noiseProfile()
-        val minEnergy = max(np.partialFloor, noiseFloor * np.partialMult)
-        if (energy < minEnergy) return false
+        // VAD 正判定在说话时只用绝对门槛，不再乘底噪倍数：有背景声时底噪×2.5 会高过真实人声，
+        // 预览会整句整句地停掉（2026-12-09 平板日志：底噪 0.0126、人声 0.02，16:45:21 后再没有预览）。
+        val minEnergy = np.partialFloor
+        if (energy < minEnergy) {
+            notePreviewSkip(
+                "能量", log = true,
+                detail = "energy=${"%.4f".format(energy)} 门槛=${"%.4f".format(minEnergy)} 底噪=${"%.4f".format(noiseFloor)}",
+            )
+            return false
+        }
         lastPartialAt = now
         val epoch = bufferEpoch
         partialInFlight = true
@@ -999,22 +1399,33 @@ class LiveController(private val app: App) {
             try {
                 val partialStart = SystemClock.elapsedRealtime()
                 val res = asr.transcribeDetailed(samples, sourceLangPref, isPartial = true)
+                val cost = SystemClock.elapsedRealtime() - partialStart
+                lastPreviewCostMs = cost
                 val text = res.text
-                if (text.isBlank()) return@launch
+                if (text.isBlank()) {
+                    previewStats.merge("空结果", 1) { a, b -> a + b }
+                    return@launch
+                }
                 if (isHallucination(text, energy, samples.size / 16000.0, res.event, fileMode = false)) {
+                    previewStats.merge("幻觉", 1) { a, b -> a + b }
                     AppLog.d("Live", "忽略预览杂音幻觉 text=${text.take(20)} event=${res.event} rms=${"%.4f".format(energy)}")
                     return@launch
                 }
                 if (_state.value.sessionId != sid) return@launch
                 if (!_state.value.running || _state.value.paused) return@launch
                 // 缓冲已经换句/换会话时，这个结果属于上一段，不能写回预览或 fallback。
-                if (epoch != bufferEpoch) return@launch
+                if (epoch != bufferEpoch) {
+                    previewStats.merge("已换句", 1) { a, b -> a + b }
+                    return@launch
+                }
                 if (text == lastPartialText) return@launch
                 lastPartialText = text
+                previewStats.merge("成功", 1) { a, b -> a + b }
                 val lang = res.lang
                 AppLog.d(
                     "Live",
-                    "预览识别 ${SystemClock.elapsedRealtime() - partialStart}ms text=${text.length}字 lang=${lang.ifBlank { sourceLangPref }}",
+                    "预览识别 ${cost}ms len=${"%.1f".format(samples.size / 16000.0)}s text=${text.length}字 " +
+                        "lang=${lang.ifBlank { sourceLangPref }}",
                 )
                 draftGeneration++
                 val draftGen = draftGeneration
@@ -1023,7 +1434,7 @@ class LiveController(private val app: App) {
                         it.copy(partialSrc = text, partialTgt = "", partialDraft = false)
                     } else it
                 }
-                val hasEnoughForDraft = text.count { it in '\u4E00'..'\u9FFF' } >= 4 || text.length >= 10
+                val hasEnoughForDraft = text.count { it in '一'..'鿿' } >= 4 || text.length >= 10
                 if (settings.draftTranslate && settings.llmMode != SettingsData.MODE_API &&
                     !draftSuppressed && hasEnoughForDraft &&
                     SystemClock.elapsedRealtime() - lastDraftAt > DRAFT_INTERVAL_MS
@@ -1081,14 +1492,31 @@ class LiveController(private val app: App) {
         }
 
         scope.launch {
-            for (job in translateChannel) {
+            while (true) {
+                val entry = translateQueue.next(quietForMs())
+                if (entry == null) {
+                    // 没活干：等新任务；有待补译的句子时每 0.5 秒看一次是不是安静下来了。
+                    withTimeoutOrNull(if (translateQueue.backfillCount() > 0) 500L else 10_000L) {
+                        translateSignal.receive()
+                    }
+                    continue
+                }
                 try {
-                    handleTranslation(job)
+                    handleTranslation(entry)
                 } catch (t: Throwable) {
                     AppLog.e("Live", "翻译任务异常", t)
                 } finally {
-                    translatePending.decrementAndGet()
+                    if (translateQueue.finish(entry)) {
+                        backfillInterrupted.incrementAndGet()
+                        AppLog.d(
+                            "Live",
+                            "补译让路 seg=${entry.job.segmentId} 放回队首 下次要安静${translateQueue.backfillIdleMs()}ms " +
+                                "待补译=${translateQueue.backfillCount()}",
+                        )
+                    }
                     refreshPendingQueue()
+                    maybeResumePreview()
+                    updateBackfillStatus()
                 }
             }
         }
@@ -1107,7 +1535,7 @@ class LiveController(private val app: App) {
             for (job in diarizeChannel) {
                 try {
                     var waited = 0
-                    while ((finalPending.get() > 0 || translatePending.get() > 0) &&
+                    while ((finalPending.get() > 0 || translateQueue.pending() > 0) &&
                         _state.value.sessionId == job.sessionId && waited < 10
                     ) {
                         delay(150)
@@ -1169,25 +1597,53 @@ class LiveController(private val app: App) {
             return
         }
         val fileMode = _state.value.source == LiveSource.FILE
-        val segEnergy = rms(job.samples)
-        val segDurSec = job.samples.size / 16000.0
+        // 本段自己的音频（去掉只给识别当上下文的上一段结尾）：能量、时长、保存录音、说话人识别都只看这部分。
+        val ownSamples = if (job.contextSamples > 0) {
+            job.samples.copyOfRange(job.contextSamples.coerceAtMost(job.samples.size), job.samples.size)
+        } else job.samples
+        val segEnergy = rms(ownSamples)
+        val segDurSec = ownSamples.size / 16000.0
         val asrStarted = SystemClock.elapsedRealtime()
+        // 开始识别时谁还在占 CPU：识别慢的时候一眼看出是翻译、草稿、预览还是校对在抢。
+        val busyAtStart = buildList {
+            if (finalTranslating) add("翻译")
+            if (draftInFlight.get() > 0) add("草稿")
+            if (partialInFlight) add("预览")
+            if (correctInFlight.get() > 0) add("校对")
+        }.joinToString(",").ifEmpty { "无" }
         var finalText = ""
         var lang = ""
         var event = ""
         var asrFailed = false
+        var asrWaitMs = 0L
+        var asrDecodeMs = 0L
         try {
             if (job.samples.isNotEmpty()) {
                 val res = asr.transcribeDetailed(job.samples, job.sourceLang, isPartial = false)
                 finalText = res.text
                 lang = res.lang
                 event = res.event
+                asrWaitMs = res.waitMs
+                asrDecodeMs = res.decodeMs
             }
         } catch (t: Throwable) {
             asrFailed = true
             AppLog.e("Live", "最终识别异常 len=${job.samples.size} samples", t)
         }
         val asrMs = SystemClock.elapsedRealtime() - asrStarted
+        var overlapOnly = false
+        if (job.contextSamples > 0 && finalText.isNotBlank()) {
+            val (kept, removed) = TextOverlap.strip(lastFinalSrc, finalText)
+            if (removed > 0) {
+                AppLog.d(
+                    "Live",
+                    "去掉上文重叠 ${removed}词（前接上文=${job.contextSamples / 16}ms）" +
+                        if (debugBuild) " 整段=$finalText 保留=$kept" else "",
+                )
+            }
+            overlapOnly = kept.isBlank()
+            finalText = kept
+        }
         val asrDoneWallMs = if (job.vadEndWallMs > 0L) System.currentTimeMillis() else 0L
         if (asrMs > 1800 && !draftSuppressed) {
             draftSuppressed = true
@@ -1200,6 +1656,7 @@ class LiveController(private val app: App) {
         val filteredNoise = !asrFailed && finalText.isNotBlank() &&
             isHallucination(finalText, segEnergy, segDurSec, event, fileMode = fileMode)
         if (filteredNoise) {
+            lastFinalSrc = ""
             AppLog.d(
                 "Live",
                 "过滤杂音幻觉 text=${finalText.take(24)} event=$event rms=${"%.4f".format(segEnergy)} dur=${"%.2f".format(segDurSec)}s",
@@ -1226,12 +1683,14 @@ class LiveController(private val app: App) {
         }
         AppLog.d(
             "Live",
-            "最终识别 ${asrMs}ms len=${"%.2f".format(segDurSec)}s rms=${"%.4f".format(segEnergy)} event=$event " +
-                "text=${text.length}字 fallback=$usedFallback asrStatus=${asr.status.value}"
+            "最终识别 ${asrMs}ms [${job.reason}] 排队=${asrStarted - job.endedAtMs}ms 等锁=${asrWaitMs}ms 解码=${asrDecodeMs}ms " +
+                "len=${"%.2f".format(segDurSec)}s rms=${"%.4f".format(segEnergy)} event=$event " +
+                "text=${text.length}字 fallback=$usedFallback 同时在跑=$busyAtStart asrStatus=${asr.status.value}"
         )
         if (text.isBlank()) {
             // 仅在音频有明显人声能量（>=0.015）却连续解出空文本时告警，避免安静杂音误报故障。
-            if (segEnergy >= 0.015f || asrFailed) emptyFinals++
+            lastFinalSrc = ""
+            if ((segEnergy >= 0.015f || asrFailed) && !overlapOnly) emptyFinals++
             _state.update { st ->
                 val cleaned = if (job.provisionalId != null) {
                     st.segments.filterNot { it.id == job.provisionalId }
@@ -1250,6 +1709,7 @@ class LiveController(private val app: App) {
             return
         }
         emptyFinals = 0
+        lastFinalSrc = text
         val low = looksLowConfidence(text) || usedFallback
         var saved = true
         val id = try {
@@ -1298,24 +1758,36 @@ class LiveController(private val app: App) {
                 )
             }
         }
+        if (debugBuild) {
+            // 只有可调试安装包才把识别原文写进日志（核对切句有没有丢字/重复）；正式包不记录课堂内容。
+            AppLog.d("Live", "调试原文 seg=$id [${job.reason}] $text")
+        }
+        if (job.audioEndAt > 0L) {
+            val now = SystemClock.elapsedRealtime()
+            AppLog.d(
+                "Live",
+                "原文上屏 seg=$id [${job.reason}] 说完→上屏=${now - job.audioEndAt}ms " +
+                    "(说完→切句=${job.endedAtMs - job.audioEndAt}ms 等识别=${asrStarted - job.endedAtMs}ms 识别=${asrMs}ms)",
+            )
+        }
         // 先取消正在进行的草稿并立即下发正式翻译，把 WAV 落盘和声纹识别移出关键路径，最小化首字延迟。
         draftGeneration++
         translationEpoch++
         if (draftInFlight.get() > 0 && !finalTranslating) app.llm.cancelTranslation()
-        translatePending.incrementAndGet()
-        refreshPendingQueue()
-        translateChannel.send(
+        enqueueTranslation(
             TranslateJob(
                 job.sessionId, id, text, lang, job.endedAtMs,
                 job.targetLang, glossaryText.ifBlank { job.glossary }, job.courseId, settings,
                 job.vadEndWallMs, asrDoneWallMs,
-            )
+                audioEndAt = job.audioEndAt,
+            ),
+            live = !fileMode,
         )
         if (settings.keepAudio && job.samples.isNotEmpty() && saved && id > 0) {
             val idx = segmentIndex++
             scope.launch(Dispatchers.IO) {
                 val f: File = app.repo.audioFile(job.sessionId, idx)
-                if (runCatching { WavUtil.write(f, job.samples) }.isSuccess) {
+                if (runCatching { WavUtil.write(f, ownSamples) }.isSuccess) {
                     val path = f.absolutePath
                     runCatching { app.db.updateSegmentAudioPath(id, path) }
                     updateSegment(id) { it.copy(audioPath = path) }
@@ -1323,19 +1795,34 @@ class LiveController(private val app: App) {
             }
         }
         if (settings.diarization && job.samples.isNotEmpty()) {
-            diarizeChannel.trySend(DiarizeJob(job.sessionId, id, job.samples))
+            diarizeChannel.trySend(DiarizeJob(job.sessionId, id, ownSamples))
         }
     }
 
-    private suspend fun handleTranslation(job: TranslateJob) {
+    private suspend fun handleTranslation(entry: TranslateQueue.Entry<TranslateJob>) {
+        val job = entry.job
+        val backfill = entry.kind == TranslateQueue.Kind.BACKFILL
+        val liveKind = entry.kind == TranslateQueue.Kind.LIVE
         val settings = app.settings.value
         // 新会话已经开始或正在启动时，旧会话积压的翻译任务直接跳过，别让新字幕排队。
         val curState = _state.value
         if ((curState.running || curState.starting) && curState.sessionId != job.sessionId) return
+        // 日志标记：补译 / 合并（seg=前面几句+本句）。
+        val tag = when {
+            backfill -> " [补译]"
+            job.mergedIds.isNotEmpty() -> " [合并 ${(job.mergedIds + job.segmentId).joinToString("+")}]"
+            else -> ""
+        }
+        if (backfill) {
+            // 补译前先停掉草稿：草稿和补译抢同一个翻译模型。
+            draftGeneration++
+            if (draftInFlight.get() > 0) app.llm.cancelTranslation()
+        }
         AppLog.d(
             "Live",
-            "翻译开始 segment=${job.segmentId} text=${job.text.length}字 src=${job.srcLang} " +
-                "target=${job.targetLang} glossary=${job.glossary.length}字",
+            "翻译开始$tag segment=${job.segmentId} text=${job.text.length}字 src=${job.srcLang} " +
+                "target=${job.targetLang} glossary=${job.glossary.length}字" +
+                if (backfill) " 待补译=${translateQueue.backfillCount()}" else "",
         )
         val sb = StringBuilder()
         var firstAt = 0L
@@ -1343,17 +1830,17 @@ class LiveController(private val app: App) {
         finalTranslating = true
         val translationStartedAt = SystemClock.elapsedRealtime()
         val queuedMs = translationStartedAt - job.finalizedAt
-        if (queuedMs > 3000 && _state.value.source != LiveSource.FILE) {
-            AppLog.d("Live", "翻译排队 ${queuedMs}ms segment=${job.segmentId} pending=${translatePending.get()}")
+        if (queuedMs > 3000 && !backfill && _state.value.source != LiveSource.FILE) {
+            AppLog.d("Live", "翻译排队$tag ${queuedMs}ms segment=${job.segmentId} pending=${translateQueue.pending()}")
         }
         try {
             // 模式/API 地址按入队时快照，避免排队期间切换内置/API 把旧句子发错地方；
             // 本地模型版本和线程跟随当前设置，避免旧任务把刚加载的新模型又换回去。
             val cfg = if (job.settings.llmMode == SettingsData.MODE_API) job.settings
             else job.settings.copy(modelVariant = settings.modelVariant, llmThreads = settings.llmThreads)
-            // 按设置提取当前句之前的 N 句原文作为轻量上下文，显著提升代词与跨句连贯度，
-            // 且上下文放在 user 消息中，不破坏 System Prompt + 术语表的 KV Prefix Cache。
-            val ctxCount = settings.translationContext.coerceIn(0, 3)
+            // 只有 API 翻译按设置带上前 N 句原文；内置 Hy-MT2 用官方模板只翻当前句
+            // （带前文会把上一句再翻一遍，也更慢，2026-12-09 平板实测）。
+            val ctxCount = if (cfg.llmMode == SettingsData.MODE_API) settings.translationContext.coerceIn(0, 3) else 0
             val prevContext = if (ctxCount > 0 && _state.value.sessionId == job.sessionId) {
                 val segs = _state.value.segments
                 val idx = segs.indexOfLast { it.id == job.segmentId }
@@ -1377,6 +1864,16 @@ class LiveController(private val app: App) {
                 val isFirst = sb.isEmpty() && firstAt == 0L
                 if (isFirst) {
                     firstAt = now
+                    if (job.audioEndAt > 0L) {
+                        AppLog.d(
+                            "Live",
+                            "译文首字$tag seg=${job.segmentId} 说完→首字=${now - job.audioEndAt}ms " +
+                                "翻译排队=${translationStartedAt - job.finalizedAt}ms 翻译首字=${now - translationStartedAt}ms",
+                        )
+                        if (liveKind && now - job.audioEndAt > LAG_FIRST_TOKEN_MS) {
+                            pausePreviewForLag("说完→译文首字=${now - job.audioEndAt}ms")
+                        }
+                    }
                     if (job.vadEndWallMs > 0L) {
                         val wall = System.currentTimeMillis()
                         AppLog.d(
@@ -1388,12 +1885,29 @@ class LiveController(private val app: App) {
                 }
                 sb.append(piece)
                 // 首字 0ms 立即上屏；后续流式每 45ms 合并刷新一次，减少 Compose 重组开销与 CPU 争抢。
-                if (isFirst || now - lastUiPushAt >= 45L) {
+                // 补译可能被实时句打断，翻完才一次写上去。
+                if (!backfill && (isFirst || now - lastUiPushAt >= 45L)) {
                     lastUiPushAt = now
                     updateSegment(job.segmentId) { it.copy(tgt = sb.toString(), draftTgt = false) }
                 }
             }
             val finalText = result.ifBlank { sb.toString() }.trim()
+            if (!translateQueue.tryCommit(entry)) {
+                AppLog.d("Live", "补译被打断 seg=${job.segmentId} 用时=${SystemClock.elapsedRealtime() - translationStartedAt}ms，结果丢掉")
+                return
+            }
+            if (sessionReplaced(job.sessionId)) {
+                AppLog.d("Live", "新会话已开始，丢掉上一场的译文 seg=${job.segmentId}")
+                return
+            }
+            if (job.audioEndAt > 0L || backfill) {
+                val now = SystemClock.elapsedRealtime()
+                AppLog.d(
+                    "Live",
+                    "译文完成$tag seg=${job.segmentId} 说完→完成=${if (job.audioEndAt > 0L) now - job.audioEndAt else -1}ms " +
+                        "翻译用时=${now - translationStartedAt}ms 原文${job.text.length}字 译文${finalText.length}字",
+                )
+            }
             if (job.vadEndWallMs > 0L) {
                 AppLog.d(
                     "Lat",
@@ -1406,12 +1920,24 @@ class LiveController(private val app: App) {
                 runCatching {
                     withContext(Dispatchers.IO) { app.db.updateSegmentTranslation(job.segmentId, finalText) }
                 }.onFailure { AppLog.e("Live", "保存译文失败", it) }
-                if (firstAt > 0 && _state.value.sessionId == job.sessionId) {
+                // 合并翻译时前面几句的译文在本句里：库里也写上提示，课后「补译」不会把它们再单独翻一遍。
+                job.mergedIds.forEach { sid ->
+                    updateSegment(sid) { it.copy(tgt = TGT_MERGED, draftTgt = false) }
+                    runCatching {
+                        withContext(Dispatchers.IO) { app.db.updateSegmentTranslation(sid, TGT_MERGED) }
+                    }.onFailure { AppLog.e("Live", "保存合并提示失败", it) }
+                }
+                if (backfill) {
+                    backfillDone.incrementAndGet()
+                    AppLog.d("Live", "补译完成 seg=${job.segmentId} 还剩=${translateQueue.backfillCount() - 1}")
+                }
+                if (firstAt > 0 && liveKind && _state.value.sessionId == job.sessionId) {
                     // 文件是全速转写，排队时间不代表翻译速度；实时模式才显示从说完到首字的端到端延迟。
                     val latencyFrom = if (_state.value.source == LiveSource.FILE) translationStartedAt else job.finalizedAt
                     _state.update { it.copy(lastLatencyMs = firstAt - latencyFrom) }
                 }
-                if (settings.autoQuestion && settings.assistantEnabled &&
+                // 补译的是早先的句子，自动提问已经过时，不再触发。
+                if (!backfill && settings.autoQuestion && settings.assistantEnabled &&
                     _state.value.sessionId == job.sessionId
                 ) {
                     maybeEnqueueQuestion(job.segmentId, job.text, finalText, job.courseId)
@@ -1423,41 +1949,160 @@ class LiveController(private val app: App) {
                 }
             }
         } catch (e: Throwable) {
-            AppLog.e("Live", "翻译失败 segment=${job.segmentId} text=${job.text.take(40)}", e)
-            updateSegment(job.segmentId) {
-                it.copy(
-                    tgt = if (it.tgt.isBlank() || it.tgt == "译文中…" || it.draftTgt)
-                        "（翻译失败：${e.message?.take(80) ?: "未知错误"}）"
-                    else it.tgt,
-                    draftTgt = false,
-                )
+            if (!translateQueue.tryCommit(entry)) {
+                AppLog.d("Live", "补译被打断 seg=${job.segmentId}（${e.javaClass.simpleName}）")
+                return
             }
-            if (settings.autoQuestion && settings.assistantEnabled &&
+            AppLog.e("Live", "翻译失败$tag segment=${job.segmentId} text=${job.text.take(40)}", e)
+            (job.mergedIds + job.segmentId).forEach { sid ->
+                updateSegment(sid) {
+                    it.copy(
+                        tgt = if (it.tgt.isBlank() || it.tgt == "译文中…" || it.draftTgt)
+                            "（翻译失败：${e.message?.take(80) ?: "未知错误"}）"
+                        else it.tgt,
+                        draftTgt = false,
+                    )
+                }
+            }
+            if (!backfill && settings.autoQuestion && settings.assistantEnabled &&
                 _state.value.sessionId == job.sessionId
             ) {
                 maybeEnqueueQuestion(job.segmentId, job.text, "", job.courseId)
             }
         } finally {
             finalTranslating = false
-            // 补译模式：最后一条任务完成时自动将状态从「正在补译…」更新为「补译完成」。
-            if (!_state.value.running && translatePending.get() <= 1 &&
-                _state.value.sessionId == job.sessionId &&
-                _state.value.status.startsWith("正在补译")
-            ) {
-                _state.update {
-                    if (!it.running && it.sessionId == job.sessionId && it.status.startsWith("正在补译")) {
-                        it.copy(status = "补译完成")
-                    } else it
+        }
+    }
+
+    /** 这句所属的会话已经被新开的一场取代（新会话在启动或在跑）。 */
+    private fun sessionReplaced(sessionId: Long): Boolean {
+        val st = _state.value
+        return (st.running || st.starting) && st.sessionId != sessionId
+    }
+
+    /**
+     * 正式翻译入队。实时音源走「正在翻 1 句 + 最多等 1 句」：等着的那句和新句合起来短就合并翻译，
+     * 否则等着的那句改成待补译（原文照常显示和入库，译文先空着，空闲时补上）。文件转写按顺序全翻。
+     */
+    private fun enqueueTranslation(job: TranslateJob, live: Boolean) {
+        if (!live) {
+            translateQueue.offerManual(job)
+        } else {
+            when (val offer = translateQueue.offerLive(job)) {
+                is TranslateQueue.Offer.Queued -> Unit
+                is TranslateQueue.Offer.Merged -> {
+                    translateMerged.incrementAndGet()
+                    val older = offer.older
+                    val ids = older.mergedIds + older.segmentId
+                    AppLog.d(
+                        "Live",
+                        "翻译合并 seg=${(ids + job.segmentId).joinToString("+")} 合计${offer.words}词（等着的句子和新句一起翻）",
+                    )
+                    ids.forEach { sid -> updateSegment(sid) { it.copy(tgt = TGT_MERGED, draftTgt = true) } }
+                }
+                is TranslateQueue.Offer.Skipped -> {
+                    val skipped = offer.skipped
+                    val ids = skipped.mergedIds + skipped.segmentId
+                    translateSkipped.addAndGet(ids.size)
+                    AppLog.d(
+                        "Live",
+                        "翻译跳过 seg=${ids.joinToString("+")} 原因=后面又说完一句（两句合计${offer.combinedWords}词，太长不合并） " +
+                            "待补译=${translateQueue.backfillCount()}",
+                    )
+                    updateSegment(skipped.segmentId) { it.copy(tgt = TGT_BACKFILL, draftTgt = true) }
                 }
             }
+            val running = translateQueue.inFlightKind()
+            if (running != null && running != TranslateQueue.Kind.BACKFILL && translateQueue.hasWaiting()) {
+                pausePreviewForLag("有句子在等翻译")
+            }
+            if (translateQueue.cancelBackfillForLive { app.llm.cancelTranslation() }) {
+                AppLog.d("Live", "实时句到了，取消正在跑的补译 待补译=${translateQueue.backfillCount()}")
+            }
         }
+        refreshPendingQueue()
+        translateSignal.trySend(Unit)
+    }
+
+    /** 等着的句子并进新句：原文按顺序接起来，译文写在新句下；排队时间从等得最久的那句算。 */
+    private fun mergeTranslateJobs(older: TranslateJob, newer: TranslateJob): TranslateJob {
+        val a = older.text.trimEnd()
+        val b = newer.text.trimStart()
+        val cjk = { c: Char -> c.code in 0x3040..0x30FF || c.code in 0x3400..0x9FFF || c.code in 0xAC00..0xD7AF }
+        val sep = if (a.isEmpty() || b.isEmpty() || cjk(a.last()) || cjk(b.first())) "" else " "
+        return newer.copy(
+            text = a + sep + b,
+            finalizedAt = older.finalizedAt,
+            mergedIds = older.mergedIds + older.segmentId + newer.mergedIds,
+        )
+    }
+
+    /** 补译用：多久没人说话了。会话没在跑（已结束/暂停）时视为一直安静；还有句子在等识别时不算安静。 */
+    private fun quietForMs(): Long {
+        val st = _state.value
+        if (!st.running || st.paused) return Long.MAX_VALUE
+        if (finalPending.get() > 0) return 0L
+        return SystemClock.elapsedRealtime() - lastVoiceAt
+    }
+
+    /** 翻译落后（有句子在等，或上一句说完→译文首字太久）：暂停实时预览识别和草稿翻译，把 CPU 留给翻译。 */
+    private fun pausePreviewForLag(reason: String) {
+        synchronized(lagLock) {
+            if (previewPausedForLag || !_state.value.running) return
+            previewPausedForLag = true
+            lagPausedAt = SystemClock.elapsedRealtime()
+        }
+        draftGeneration++
+        if (draftInFlight.get() > 0 && !finalTranslating) app.llm.cancelTranslation()
+        AppLog.d("Live", "翻译落后，暂停预览和草稿 原因=$reason")
+    }
+
+    /** 实时翻译队列清空（补译不算）后恢复预览和草稿；[force] 用于会话开始/结束时复位。 */
+    private fun maybeResumePreview(force: Boolean = false) {
+        val pausedMs: Long
+        synchronized(lagLock) {
+            if (!previewPausedForLag) return
+            if (!force && translateQueue.liveBusy()) return
+            previewPausedForLag = false
+            pausedMs = SystemClock.elapsedRealtime() - lagPausedAt
+        }
+        AppLog.d("Live", "翻译跟上了，恢复预览和草稿 暂停了${pausedMs}ms")
+    }
+
+    /** 会话结束后在后台继续补译时更新界面状态；全部补完（含手动「补译」）时显示「补译完成」。 */
+    private fun updateBackfillStatus() {
+        val st = _state.value
+        if (st.running || st.starting || !st.status.startsWith("正在补译")) return
+        val left = translateQueue.pending() + translateQueue.backfillCount()
+        if (left > 0) {
+            val text = "正在补译 $left 句…"
+            if (st.status != text) _state.update { if (!it.running && it.status.startsWith("正在补译")) it.copy(status = text) else it }
+            return
+        }
+        _state.update { if (!it.running && !it.starting && it.status.startsWith("正在补译")) it.copy(status = "补译完成") else it }
+        AppLog.d("Live", "补译全部完成 session=${st.sessionId} 本场已补译=${backfillDone.get()}")
+    }
+
+    /** 10 秒状态行里的翻译队列情况。 */
+    private fun translateStatusText(): String {
+        val kind = when (translateQueue.inFlightKind()) {
+            TranslateQueue.Kind.LIVE -> "实时"
+            TranslateQueue.Kind.MANUAL -> "手动"
+            TranslateQueue.Kind.BACKFILL -> "补译"
+            null -> "无"
+        }
+        return "在翻=$kind 等待=${if (translateQueue.hasWaiting()) 1 else 0} 待补译=${translateQueue.backfillCount()} " +
+            "跳过=${translateSkipped.get()} 合并=${translateMerged.get()} 已补译=${backfillDone.get()} " +
+            "补译让路=${backfillInterrupted.get()} 预览暂停=${if (previewPausedForLag) "是" else "否"}"
     }
 
     private suspend fun handleDraft(job: DraftJob) {
         if (job.generation != draftGeneration || draftSuppressed) return
+        // 翻译落后、或者翻译模型正在补译时不出草稿。
+        if (previewPausedForLag || translateQueue.inFlightKind() != null) return
         // API 模式下草稿会和正式翻译抢同一个接口，容易触发网关空响应/限流，直接跳过。
         if (app.settings.value.llmMode == SettingsData.MODE_API) return
-        if (translatePending.get() > 0 || finalPending.get() > 0) return
+        if (translateQueue.pending() > 0 || finalPending.get() > 0) return
         val sb = StringBuilder()
         var lastUiPushAt = 0L
         backgroundTasks.incrementAndGet()
@@ -1474,7 +2119,7 @@ class LiveController(private val app: App) {
                 allowEmpty = true,
             ) { piece ->
                 if (job.generation != draftGeneration || job.text != lastPartialText ||
-                    translatePending.get() > 0 || finalPending.get() > 0
+                    translateQueue.pending() > 0 || finalPending.get() > 0
                 ) {
                     if (!finalTranslating) app.llm.cancelTranslation()
                     return@translate
@@ -1502,25 +2147,49 @@ class LiveController(private val app: App) {
 
     private suspend fun maybeCorrect(segmentId: Long, text: String) {
         if (app.settings.value.llmMode == SettingsData.MODE_API) return
+        // 同音字校对只对中文有意义；英文等交给翻译模型「校对」只会被翻成中文再被丢掉，白占 CPU。
+        if (text.count { it in '\u4E00'..'\u9FFF' } < 2) return
+        // 只用本地助教模型校对：以前助教没加载时会借用翻译模型，一次十几秒，期间字幕翻译全得排队
+        // （2026-12-09 平板日志：一次校对占了翻译模型 19 秒，下一句翻译排队 6 秒）。
+        if (!app.llm.localCorrectorReady()) {
+            if (!correctSkipLogged) {
+                correctSkipLogged = true
+                AppLog.d("Live", "自动校对已开，但本地助教模型没加载，本场跳过校对（不再借用翻译模型）")
+            }
+            return
+        }
         val initial = _state.value
         if (!initial.running || initial.paused) return
-        if (translatePending.get() > 0 || finalPending.get() > 0) return
+        if (translateQueue.pending() > 0 || finalPending.get() > 0) return
         delay(1500)
         val st = _state.value
         if (!st.running || st.paused) return
-        if (translatePending.get() > 0 || finalPending.get() > 0) return
+        if (translateQueue.pending() > 0 || finalPending.get() > 0) return
         val context = st.segments.takeLast(3).joinToString(" / ") { it.src }
         val epoch = translationEpoch
         backgroundTasks.incrementAndGet()
-        if (epoch != translationEpoch || translatePending.get() > 0 || finalPending.get() > 0) {
+        if (epoch != translationEpoch || translateQueue.pending() > 0 || finalPending.get() > 0) {
             backgroundTasks.decrementAndGet()
             return
         }
+        val correctStarted = SystemClock.elapsedRealtime()
+        correctInFlight.incrementAndGet()
         val fixed = try {
             app.llm.correct(text, context)
         } finally {
+            correctInFlight.decrementAndGet()
             backgroundTasks.decrementAndGet()
-        } ?: return
+        }
+        AppLog.d(
+            "Live",
+            "校对 seg=$segmentId ${SystemClock.elapsedRealtime() - correctStarted}ms 原文${text.length}字 结果=" +
+                when (fixed) {
+                    null -> "跳过或失败"
+                    text -> "无改动"
+                    else -> "已改"
+                },
+        )
+        if (fixed == null) return
         if (epoch != translationEpoch) return
         if (fixed == text) return
         val seg = _state.value.segments.firstOrNull { it.id == segmentId } ?: return
@@ -1579,6 +2248,7 @@ class LiveController(private val app: App) {
         tgt: String,
         sessionCourse: Long? = courseId,
     ) {
+        if (simulatedSession) return
         val text = tgt.ifBlank { src }.trim()
         if (text.length < 3 || text.length > 90) return
         if (!looksLikeQuestion(src) && !looksLikeQuestion(tgt)) return
@@ -1757,13 +2427,13 @@ class LiveController(private val app: App) {
         if (cjk < answer.length * 0.2) return
         val altTarget = com.localinterpreter.tablet.llm.Langs.resolveTarget("zh", targetLangPref)
         if (altTarget == "zh") return
-        if (translatePending.get() > 0 || finalPending.get() > 0) return
+        if (translateQueue.pending() > 0 || finalPending.get() > 0) return
         delay(1200)
-        if (translatePending.get() > 0 || finalPending.get() > 0) return
+        if (translateQueue.pending() > 0 || finalPending.get() > 0) return
         val epoch = translationEpoch
         try {
             backgroundTasks.incrementAndGet()
-            if (epoch != translationEpoch || translatePending.get() > 0 || finalPending.get() > 0) {
+            if (epoch != translationEpoch || translateQueue.pending() > 0 || finalPending.get() > 0) {
                 backgroundTasks.decrementAndGet()
                 return
             }
@@ -1788,7 +2458,7 @@ class LiveController(private val app: App) {
 
     private suspend fun maybeSummarize() {
         val settings = app.settings.value
-        if (!settings.assistantEnabled) return
+        if (!settings.assistantEnabled || simulatedSession) return
         if (_state.value.assistantBusy) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastSummaryAt < 60_000) return
@@ -1796,7 +2466,7 @@ class LiveController(private val app: App) {
         val segmentsAtStart = _state.value.segments
         if (segmentsAtStart.size < 3) return
         if (segmentsAtStart.size - summaryIndex < 3) return
-        if (_state.value.speaking || translatePending.get() > 0 || finalPending.get() > 0) return
+        if (_state.value.speaking || translateQueue.pending() > 0 || finalPending.get() > 0) return
         analysisMutex.withLock {
             if (!_state.value.running || _state.value.sessionId != sessionAtStart) return
             val segments = _state.value.segments
@@ -1907,7 +2577,7 @@ class LiveController(private val app: App) {
             if (!_state.value.running || _state.value.stopping || audioChannel !== channel) return
             val fresh = com.localinterpreter.tablet.audio.MicCapture(
                 ctx,
-                { frames -> lastAudioAt = SystemClock.elapsedRealtime(); channel.trySend(frames) },
+                { frames -> offerFrames(channel, frames) },
                 { message ->
                     scope.launch {
                         if (_state.value.running) {
@@ -1989,15 +2659,21 @@ class LiveController(private val app: App) {
             sessionJob = null
             vad = null
             val deadline = SystemClock.elapsedRealtime() + 25_000
-            while ((finalPending.get() > 0 || translatePending.get() > 0) && SystemClock.elapsedRealtime() < deadline) {
+            while ((finalPending.get() > 0 || translateQueue.pending() > 0) && SystemClock.elapsedRealtime() < deadline) {
                 delay(120)
             }
             val sid = _state.value.sessionId
-            AppLog.d("Live", "结束会话 id=$sid segments=${_state.value.segments.size} pendingFinal=${finalPending.get()} pendingTranslate=${translatePending.get()}")
+            AppLog.d(
+                "Live",
+                "结束会话 id=$sid segments=${_state.value.segments.size} pendingFinal=${finalPending.get()} " +
+                    "pendingTranslate=${translateQueue.pending()} 跳过=${translateSkipped.get()} 合并=${translateMerged.get()} " +
+                    "已补译=${backfillDone.get()} 补译让路=${backfillInterrupted.get()} 待补译=${translateQueue.backfillCount()} " +
+                    thermalText,
+            )
             if (sid != null) {
                 val segments = _state.value.segments
                 val first = segments.firstOrNull { it.id > 0 }
-                val busy = finalPending.get() > 0 || translatePending.get() > 0
+                val busy = finalPending.get() > 0 || translateQueue.pending() > 0
                 if (first == null) {
                     if (busy) {
                         // 还有识别/翻译在途，保留课次，避免后续字幕写进已删除的会话。
@@ -2010,7 +2686,7 @@ class LiveController(private val app: App) {
                         }.onFailure { AppLog.e("Live", "清理空课次失败", it) }
                     }
                 } else {
-                    val title = if (first.tgt.isNotBlank()) first.tgt.take(40) else first.src.take(40)
+                    val title = if (first.tgt.isNotBlank() && !first.tgt.startsWith("（")) first.tgt.take(40) else first.src.take(40)
                     runCatching {
                         withContext(Dispatchers.IO) {
                             app.db.endSession(sid, title, _state.value.summary, "finished")
@@ -2023,13 +2699,19 @@ class LiveController(private val app: App) {
             partialInFlight = false
             if (backgroundTasks.get() > 0 && !finalTranslating) app.llm.cancelTranslation()
             val finishedSid = sid
+            maybeResumePreview(force = true)
+            // 没补完的句子在后台接着补（翻译协程见会话已结束就不再等安静），界面显示进度。
+            val leftToFill = translateQueue.backfillCount()
+            if (leftToFill > 0) AppLog.d("Live", "会话结束，后台继续补译 $leftToFill 句")
             _state.update {
                 it.copy(
                     running = false, starting = false, stopping = false, paused = false,
-                    status = "已结束", speaking = false, audioLevel = 0f,
+                    status = if (leftToFill > 0) "正在补译 $leftToFill 句…" else "已结束",
+                    speaking = false, audioLevel = 0f,
                     partialSrc = "", partialTgt = "", partialDraft = false,
                 )
             }
+            translateSignal.trySend(Unit)
             stopping = false
             if (finishedSid != null) {
                 scope.launch { postProcess(finishedSid) }
@@ -2053,6 +2735,21 @@ class LiveController(private val app: App) {
     }
 
     private suspend fun postProcess(sessionId: Long) {
+        if (simulatedSession) {
+            // 先等后台补译做完（最多 10 分钟），日志里能看到补译是否全部完成。
+            val fillDeadline = SystemClock.elapsedRealtime() + 600_000
+            while (translateQueue.backfillCount() > 0 && !_state.value.running && !_state.value.starting &&
+                SystemClock.elapsedRealtime() < fillDeadline
+            ) {
+                delay(500)
+            }
+            AppLog.d("Bench", "模拟场次补译 剩余=${translateQueue.backfillCount()} 已补译=${backfillDone.get()}")
+            // 调试用的模拟场次：不做课后总结，直接删掉这个课次和它的录音，不留在课程记录里。
+            runCatching { withContext(Dispatchers.IO) { app.repo.deleteSession(sessionId, force = true) } }
+                .onSuccess { AppLog.d("Bench", "模拟场次已删除 id=$sessionId") }
+                .onFailure { AppLog.e("Bench", "删除模拟场次失败 id=$sessionId", it) }
+            return
+        }
         try {
             if (_state.value.running || _state.value.starting) return
             val settings = app.settings.value
@@ -2173,24 +2870,28 @@ class LiveController(private val app: App) {
 
     fun retranslateMissing() {
         val st = _state.value
-        if (st.running || st.starting || translatePending.get() > 0) return
+        if (st.running || st.starting || translateQueue.pending() > 0) return
         val sid = st.sessionId ?: return
         val missing = st.segments.filter {
-            it.id > 0 && (it.tgt.isBlank() || it.tgt.startsWith("（翻译失败") || it.tgt.startsWith("（未翻译"))
+            it.id > 0 && (it.tgt.isBlank() || it.tgt.startsWith("（翻译失败") || it.tgt.startsWith("（未翻译") ||
+                it.tgt == TGT_BACKFILL)
         }
         if (missing.isEmpty()) return
+        // 还在后台补译队列里的同一句交给这次手动补译，别翻两遍。
+        val missingIds = missing.map { it.id }.toSet()
+        translateQueue.removeBackfill { it.sessionId == sid && it.segmentId in missingIds }
         val config = app.settings.value
         val target = config.targetLang.ifBlank { targetLangPref }
         missing.forEach { seg ->
             updateSegment(seg.id) { it.copy(tgt = "译文中…", draftTgt = false) }
-            translatePending.incrementAndGet()
-            translateChannel.trySend(
+            translateQueue.offerManual(
                 TranslateJob(
                     sid, seg.id, seg.src, seg.srcLang.ifBlank { guessLanguage(seg.src) },
                     SystemClock.elapsedRealtime(), target, glossaryText, courseId, config,
                 )
             )
         }
+        translateSignal.trySend(Unit)
         refreshPendingQueue()
         draftGeneration++
         translationEpoch++
@@ -2223,11 +2924,26 @@ class LiveController(private val app: App) {
      */
     fun onMemoryPressure(level: Int) {
         val running = _state.value.running
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        // level 20（TRIM_MEMORY_UI_HIDDEN）只是界面转到后台（锁屏、切应用），不是内存紧张：
+        // 以前 20 ≥ 15 被当成「内存极低」，一切到后台就把声纹和助教模型卸掉了（2026-12-09 日志 20:48:03）。
+        // 真正的内存紧张：前台 RUNNING_LOW(10)/RUNNING_CRITICAL(15)；后台缓存 BACKGROUND(40) 及以上。
+        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            AppLog.d("Memory", "界面转到后台（level=$level），不释放模型")
+            return
+        }
+        val background = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        val releaseSpeaker = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        // 正在同传时后台级别只有 COMPLETE(80) 才卸助教；没在同传时后台级别直接卸掉，下次用到再加载。
+        val releaseAssistant = if (background) {
+            !running || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        } else {
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        }
+        if (releaseSpeaker) {
             runCatching { speakerEngine.release() }
             AppLog.d("Memory", "内存紧张（level=$level），已释放声纹模型")
         }
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+        if (releaseAssistant) {
             app.llm.unloadAssistant()
             AppLog.d("Memory", "内存极低（level=$level），已释放助教模型")
             if (running) {
@@ -2315,14 +3031,14 @@ class LiveController(private val app: App) {
         val config = app.settings.value
         val target = config.targetLang.ifBlank { targetLangPref }
         updateSegment(seg.id) { it.copy(tgt = "译文中…", draftTgt = false) }
-        translatePending.incrementAndGet()
-        refreshPendingQueue()
-        translateChannel.trySend(
+        translateQueue.offerManual(
             TranslateJob(
                 sid, seg.id, seg.src, seg.srcLang.ifBlank { guessLanguage(seg.src) },
                 SystemClock.elapsedRealtime(), target, glossaryText, courseId, config,
             )
         )
+        translateSignal.trySend(Unit)
+        refreshPendingQueue()
         draftGeneration++
         translationEpoch++
         return true
@@ -2344,14 +3060,14 @@ class LiveController(private val app: App) {
         }
         val config = app.settings.value
         val target = config.targetLang.ifBlank { targetLangPref }
-        translatePending.incrementAndGet()
-        refreshPendingQueue()
-        translateChannel.trySend(
+        translateQueue.offerManual(
             TranslateJob(
                 sid, seg.id, clean, lang, SystemClock.elapsedRealtime(),
                 target, glossaryText, courseId, config,
             )
         )
+        translateSignal.trySend(Unit)
+        refreshPendingQueue()
         draftGeneration++
         translationEpoch++
         return true
@@ -2509,7 +3225,30 @@ class LiveController(private val app: App) {
         /** 预览识别至少需要 12 帧（约 0.38 秒）真实人声窗口，避免轻微杂音触发预览幻觉。 */
         private const val MIN_PARTIAL_SPEECH_WINDOWS = 12
         private const val DRAFT_INTERVAL_MS = 1200L
+        /** 电平历史保存的窗口数（512 样本一个窗口，640 个约 20 秒）。 */
+        private const val LEVEL_HISTORY = 640
+        /** 本句超过 5 秒后遇到停顿就切句；超过 8 秒在最近 1 秒最长的安静处强制切。 */
+        private const val SPLIT_SOFT_SAMPLES = 16000L * 5
+        private const val SPLIT_HARD_SAMPLES = 16000L * 8
+        /** 本句刚过 5 秒时，至少连续这么多个安静窗口（6 × 32ms = 192ms）才算停顿。 */
+        private const val PAUSE_MIN_WINDOWS = 6
+        /** 本句超过这个长度后，128ms 的停顿也切。 */
+        private const val SPLIT_RELAX_SAMPLES = 16000L * 13 / 2
+        private const val PAUSE_RELAXED_WINDOWS = 4
+        /** 强制切分只在最近这么多个窗口（约 1 秒）里找切点，说完→切句不超过约 1 秒。 */
+        private const val HARD_SEARCH_WINDOWS = 32L
+        /** 长句切分后，下一段前面带上上一段结尾这么长的音频（0.6 秒）一起识别。 */
+        private const val SPLIT_CONTEXT_SAMPLES = 16000L * 6 / 10
+        /** 预览最多识别本句最近 8 秒。 */
+        private const val PREVIEW_MAX_SAMPLES = 16000 * 8
+        /** 数人声窗口时最多要求电平高出底噪这么多倍（背景声大时不至于把正常说话挡在门外）。 */
+        private const val SPEECH_GATE_MAX_SNR = 1.5f
         private const val DRAFT_MAX_TOKENS = 32
+        /** 实时句「说完→译文首字」超过这么久就算翻译落后，暂停预览和草稿。 */
+        private const val LAG_FIRST_TOKEN_MS = 3_000L
+        /** 跳过的句子在补上之前显示的轻提示；合并翻译时前面几句的提示（译文在下一句）。 */
+        const val TGT_BACKFILL = "（待补译）"
+        const val TGT_MERGED = "（与下句合并翻译）"
         private const val DRAFT_MAX_CHARS = 72
         private val NOISE_HALLUCINATIONS = setOf(
             "嗯", "啊", "哦", "呃", "诶", "哎", "呀", "吧", "呢", "嘛", "哈", "呵", "哼",

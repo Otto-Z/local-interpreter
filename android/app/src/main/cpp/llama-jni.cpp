@@ -4,8 +4,13 @@
 
 #include <android/log.h>
 #include <jni.h>
+#include <sched.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <unistd.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -44,6 +49,17 @@ struct LlamaContext {
     std::vector<llama_token> cached_tokens;
     // Layers actually placed on a GPU (0 = CPU only, also after a silent GPU -> CPU fallback).
     int32_t gpu_layers = 0;
+    // Timing of the last generate() call, read by the app for diagnostics and the speed test:
+    // prompt tokens, of which reused from the KV prefix cache, prefill time, generated tokens,
+    // decode time, time from the call to the first emitted token (all times in microseconds).
+    int64_t last_stats[6] = {0, 0, 0, 0, 0, 0};
+    // Optional placement of the compute threads: CPU affinity mask (0 = let the scheduler decide)
+    // and nice value (0 = unchanged). Applied at the start of every generate() because each calling
+    // thread gets its own OpenMP worker team.
+    uint64_t cpu_mask = 0;
+    int32_t thread_nice = 0;
+    int32_t n_threads = 4;
+    int32_t n_threads_batch = 4;
 };
 
 // The backend registry is a plain vector inside ggml: loading the OpenCL module while another
@@ -330,7 +346,8 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_nativeBackendSummary(JNIEnv *en
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jstring modelPath,
-                                                        jint nCtx, jint nThreads, jint nGpuLayers) {
+                                                        jint nCtx, jint nThreads, jint nThreadsBatch,
+                                                        jint nGpuLayers) {
     const char *path = env->GetStringUTFChars(modelPath, nullptr);
     const std::string path_str(path ? path : "");
     env->ReleaseStringUTFChars(modelPath, path);
@@ -351,8 +368,8 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
     const int32_t online = std::max(1, (int32_t) sysconf(_SC_NPROCESSORS_ONLN));
     // Prefill is compute-bound while token decode is memory-bandwidth-bound; when user allows >=4 threads,
     // use up to (online - 1, capped at 6) for faster prompt prefill without hurting UI responsiveness.
-    const int32_t batch_threads = threads >= 4
-        ? std::min(6, std::max(threads, online - 1))
+    const int32_t batch_threads = nThreadsBatch > 0 ? nThreadsBatch
+        : threads >= 4 ? std::min(6, std::max(threads, online - 1))
         : threads;
 
     auto try_init = [&](int32_t gpu_layers) -> bool {
@@ -411,6 +428,8 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
     }
 
     h->gpu_layers = active_gpu_layers;
+    h->n_threads = threads;
+    h->n_threads_batch = batch_threads;
     h->prompt_batch = llama_batch_init(h->n_batch, 0, 1);
     h->single_batch = llama_batch_init(1, 0, 1);
     h->batches_ready = true;
@@ -424,6 +443,39 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_create(JNIEnv *env, jclass, jst
     LOGI("model ready, ctx=%d threads=%d batch_threads=%d gpu_layers=%d",
          h->n_ctx, threads, batch_threads, active_gpu_layers);
     return reinterpret_cast<jlong>(h);
+}
+
+// Pins the calling thread and its OpenMP compute team to h->cpu_mask and/or sets their nice value.
+// Returns true if the calling thread's own placement was changed (the caller restores it afterwards,
+// since JNI calls arrive on shared Kotlin IO threads).
+static bool apply_thread_policy(LlamaContext *h, cpu_set_t *saved_mask, int *saved_nice) {
+    if (h->cpu_mask == 0 && h->thread_nice == 0) return false;
+    CPU_ZERO(saved_mask);
+    sched_getaffinity(0, sizeof(cpu_set_t), saved_mask);
+    *saved_nice = getpriority(PRIO_PROCESS, 0);
+    cpu_set_t want;
+    CPU_ZERO(&want);
+    for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) {
+        if (h->cpu_mask & (1ULL << i)) CPU_SET(i, &want);
+    }
+    const uint64_t mask = h->cpu_mask;
+    const int32_t nice_value = h->thread_nice;
+    auto apply = [&]() {
+        if (mask != 0) sched_setaffinity(0, sizeof(cpu_set_t), &want);
+        if (nice_value != 0) setpriority(PRIO_PROCESS, 0, nice_value);
+    };
+#if defined(_OPENMP)
+    const int team = std::max(h->n_threads, h->n_threads_batch);
+#pragma omp parallel num_threads(team)
+    { apply(); }
+#endif
+    apply();
+    return true;
+}
+
+static void restore_thread_policy(const cpu_set_t *saved_mask, int saved_nice) {
+    sched_setaffinity(0, sizeof(cpu_set_t), saved_mask);
+    setpriority(PRIO_PROCESS, 0, saved_nice);
 }
 
 static std::string format_prompt(LlamaContext *h, const std::string &system,
@@ -481,6 +533,8 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         return !h->cancel.load(std::memory_order_relaxed);
     };
 
+    const int64_t call_start_us = ggml_time_us();
+    std::fill(std::begin(h->last_stats), std::end(h->last_stats), 0);
     std::string system = jstring_to_string(env, jsystem);
     std::string user = jstring_to_string(env, juser);
     if (user.empty()) {
@@ -520,6 +574,16 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         return env->NewStringUTF("");
     }
 
+    cpu_set_t saved_mask;
+    int saved_nice = 0;
+    const bool policy_applied = apply_thread_policy(h, &saved_mask, &saved_nice);
+    struct PolicyRestore {
+        bool active;
+        const cpu_set_t *mask;
+        int nice;
+        ~PolicyRestore() { if (active) restore_thread_policy(mask, nice); }
+    } policy_restore{policy_applied, &saved_mask, saved_nice};
+
     llama_memory_t mem = llama_get_memory(h->ctx);
     // Reuse KV cache for matching prompt prefix (e.g. identical system prompt + glossary
     // across consecutive translations), leaving at least 1 token to decode for fresh logits.
@@ -542,6 +606,9 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
 
     const int32_t n_batch = background ? std::min(h->n_batch, BACKGROUND_PREFILL_CHUNK) : h->n_batch;
     llama_batch &batch = h->prompt_batch;
+    h->last_stats[0] = (int64_t) tokens.size();
+    h->last_stats[1] = (int64_t) common_prefix;
+    const int64_t prefill_start_us = ggml_time_us();
     int32_t rc = 0;
     bool cancelled = false;
     for (int32_t off = (int32_t) common_prefix; off < (int32_t) tokens.size(); off += n_batch) {
@@ -577,6 +644,8 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         return env->NewStringUTF("");
     }
     h->cached_tokens = tokens;
+    h->last_stats[2] = ggml_time_us() - prefill_start_us;
+    const int64_t decode_start_us = ggml_time_us();
 
     const llama_token eos_token = llama_vocab_eos(vocab);
     const llama_token eot_token = llama_vocab_eot(vocab);
@@ -635,6 +704,7 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         if (n > 0) {
             pending.append(src, (size_t) n);
             const size_t flush_len = utf8_flushable_len(pending);
+            if (flush_len > 0 && h->last_stats[5] == 0) h->last_stats[5] = ggml_time_us() - call_start_us;
             if (flush_len > 0) {
                 std::string piece = pending.substr(0, flush_len);
                 pending.erase(0, flush_len);
@@ -685,9 +755,32 @@ Java_com_localinterpreter_tablet_llm_LlamaNative_generate(
         }
     }
 
+    h->last_stats[3] = generated;
+    h->last_stats[4] = ggml_time_us() - decode_start_us;
     llama_sampler_free(smpl);
     if (cbClass) env->DeleteLocalRef(cbClass);
     return to_jstring(env, full);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_localinterpreter_tablet_llm_LlamaNative_nativeSetThreadPolicy(JNIEnv *, jclass, jlong handle,
+                                                                      jlong cpuMask, jint niceValue) {
+    auto *h = reinterpret_cast<LlamaContext *>(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->cpu_mask = (uint64_t) cpuMask;
+    h->thread_nice = niceValue;
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_localinterpreter_tablet_llm_LlamaNative_nativeLastStats(JNIEnv *env, jclass, jlong handle) {
+    auto *h = reinterpret_cast<LlamaContext *>(handle);
+    jlongArray out = env->NewLongArray(6);
+    if (h && out) {
+        std::lock_guard<std::mutex> lock(h->mutex);
+        env->SetLongArrayRegion(out, 0, 6, reinterpret_cast<const jlong *>(h->last_stats));
+    }
+    return out;
 }
 
 // Marks generations on this context as background (true) or foreground (false). Set before each

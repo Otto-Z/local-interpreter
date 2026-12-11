@@ -82,7 +82,9 @@ fn pin(_cpus: &[usize]) -> bool {
 pub struct PinReport {
     /// Threads with the name (the caller and the compute threads it started).
     pub threads: usize,
-    /// Of those, how many were allowed other cores than asked (someone changed the mask).
+    /// Of those, how many were allowed cores outside the asked set (someone changed the mask).
+    /// A mask that only lacks some of the asked cores doesn't count: the kernel leaves out cores
+    /// that are paused (Qualcomm's core_ctl parks idle big cores), so 3-7 can read back as 3,4,7.
     pub drifted: usize,
     /// How many could not be pinned.
     pub failed: usize,
@@ -117,7 +119,7 @@ pub fn pin_threads_named(name: &str, cpus: &[usize]) -> PinReport {
             continue;
         }
         report.threads += 1;
-        if thread_cpus(tid).is_some_and(|have| have != want) {
+        if thread_cpus(tid).is_some_and(|have| widened(&have, &want)) {
             report.drifted += 1;
         }
         if !pin_thread(tid, &want) {
@@ -125,6 +127,12 @@ pub fn pin_threads_named(name: &str, cpus: &[usize]) -> PinReport {
         }
     }
     report
+}
+
+/// Whether `have` allows a core outside the sorted `want`. Fewer cores is not a change: paused
+/// cores are left out of what the kernel reports.
+fn widened(have: &[usize], want: &[usize]) -> bool {
+    have.iter().any(|c| want.binary_search(c).is_err())
 }
 
 /// Cores the calling thread may run on, as the kernel reports them now.
@@ -260,6 +268,16 @@ mod tests {
             pin_threads_named("li-pin-test-thread-long", &[]),
             PinReport::default()
         );
+    }
+
+    #[test]
+    fn parked_cores_are_not_a_changed_mask() {
+        let want = [3, 4, 5, 6, 7];
+        // core_ctl paused cpu5 and cpu6: the read-back is smaller, nobody changed the mask.
+        assert!(!widened(&[3, 4, 7], &want));
+        assert!(!widened(&want, &want));
+        // MIUI moved the thread to little cores.
+        assert!(widened(&[0, 1, 2, 3, 4, 7], &want));
     }
 
     #[test]

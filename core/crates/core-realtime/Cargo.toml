@@ -1,0 +1,14 @@
+[package]
+name = "core-realtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live interpretation sessions on the local engines: streaming recognition, incremental (fluid) translation and sentence-end retranslation"
+
+[dependencies]
+core-asr.workspace = true
+core-live.workspace = true
+core-llama.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

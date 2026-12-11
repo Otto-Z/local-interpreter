@@ -5,13 +5,15 @@
 //! * VAD and speaker tests use the models bundled with the Android app (`android/app/src/main/assets`).
 //! * `SENSEVOICE_DIR`: folder with SenseVoice `model.int8.onnx` + `tokens.txt` (the official
 //!   `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17` release). Recognition tests skip without it.
+//! * `STREAMING_ASR_DIR`: a streaming zipformer transducer release, e.g. the official
+//!   `sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use core_asr::{
     cosine_similarity, read_wav, SenseVoice, SenseVoiceConfig, Sherpa, SpeakerEmbedder,
-    SpeakerEmbedderConfig, Vad, VadConfig,
+    SpeakerEmbedderConfig, StreamingAsr, StreamingAsrConfig, Vad, VadConfig,
 };
 
 fn assets() -> PathBuf {
@@ -228,4 +230,79 @@ fn missing_models_are_reported() {
         .err()
         .unwrap();
     assert!(matches!(err, core_asr::AsrError::ModelNotFound(_)));
+}
+
+#[test]
+fn streaming_asr_shows_text_while_audio_arrives() {
+    let Some(s) = sherpa() else {
+        return eprintln!("SHERPA_ONNX_LIB not set; skipped");
+    };
+    let Some(dir) = std::env::var_os("STREAMING_ASR_DIR").map(PathBuf::from) else {
+        return eprintln!("STREAMING_ASR_DIR not set; skipped");
+    };
+    let cfg = StreamingAsrConfig::from_dir(&dir).unwrap();
+    assert!(cfg.encoder.to_string_lossy().contains("encoder"));
+    let asr = StreamingAsr::new(s, cfg).unwrap();
+
+    // Feed the microphone way (32 ms blocks) and watch the text grow before the audio ends.
+    let audio = test_audio();
+    let mut stream = asr.stream().unwrap();
+    let mut first_text_at: Option<usize> = None;
+    let mut updates = 0;
+    let mut last = String::new();
+    for (i, block) in audio.chunks(512).enumerate() {
+        stream.accept(block).unwrap();
+        stream.decode();
+        let r = stream.result();
+        if r.text != last {
+            updates += 1;
+            first_text_at.get_or_insert(i * 512);
+            assert_eq!(r.tokens.len(), r.timestamps.len());
+            last = r.text;
+        }
+    }
+    stream.finish();
+    stream.decode();
+    let full = stream.result();
+    eprintln!(
+        "streaming: {} updates, first text after {:.2}s of {:.2}s audio: {}",
+        updates,
+        first_text_at.unwrap_or(0) as f32 / 16000.0,
+        audio.len() as f32 / 16000.0,
+        full.text
+    );
+    assert!(updates >= 5, "text should grow in steps, got {updates}");
+    assert!(first_text_at.unwrap() < audio.len() / 2);
+    let han = full
+        .text
+        .chars()
+        .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+        .count();
+    assert!(han >= 20, "expected Chinese text, got {:?}", full.text);
+    let ts = &full.timestamps;
+    assert!(ts.windows(2).all(|w| w[0] <= w[1]), "timestamps go forward");
+    assert!(full.last_token_at().unwrap() <= audio.len() as f32 / 16000.0 + 0.5);
+    assert_eq!(stream.samples_fed(), audio.len() as u64);
+
+    // Reset starts over; a second stream of the same model is independent.
+    stream.reset();
+    assert_eq!(stream.samples_fed(), 0);
+    stream.decode();
+    assert!(stream.result().text.is_empty());
+    let mut other = asr.stream().unwrap();
+    other.accept(&audio[..16000 * 3]).unwrap();
+    other.decode();
+    assert!(!other.result().text.is_empty());
+
+    // English sample from the release, if present.
+    if let Ok((en, 16000)) = read_wav(&dir.join("test_wavs/1.wav")) {
+        let mut st = asr.stream().unwrap();
+        for block in en.chunks(512) {
+            st.accept(block).unwrap();
+            st.decode();
+        }
+        st.finish();
+        st.decode();
+        eprintln!("release sample 1.wav: {}", st.result().text);
+    }
 }

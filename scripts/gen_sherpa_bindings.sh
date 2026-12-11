@@ -31,6 +31,11 @@ FUNCS=(
   SherpaOnnxOnlineStreamAcceptWaveform SherpaOnnxOnlineStreamInputFinished
   SherpaOnnxSpeakerEmbeddingExtractorIsReady SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding
   SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding SherpaOnnxDestroyOnlineStream
+  # Streaming recognizer (x-asr zipformer transducer, fluid mode)
+  SherpaOnnxCreateOnlineRecognizer SherpaOnnxDestroyOnlineRecognizer
+  SherpaOnnxCreateOnlineStream SherpaOnnxIsOnlineStreamReady SherpaOnnxDecodeOnlineStream
+  SherpaOnnxGetOnlineStreamResult SherpaOnnxDestroyOnlineRecognizerResult
+  SherpaOnnxOnlineStreamReset
 )
 ALLOW=$(IFS='|'; echo "${FUNCS[*]}")
 

@@ -17,7 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 pub use engine::{
-    ChatPrompt, GenerateParams, GenerateStats, Generation, LlamaModel, ModelConfig, ModelInfo,
+    ChatPrompt, GenerateOptions, GenerateParams, GenerateStats, Generation, LlamaModel,
+    ModelConfig, ModelInfo, DEFAULT_MAX_DRAFT,
 };
 pub use template::PromptFormat;
 

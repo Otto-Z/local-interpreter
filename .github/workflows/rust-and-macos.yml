@@ -57,7 +57,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          # The on-device engine bridge for the apps is behind a feature; lint it too.
+          cargo clippy -p core-ffi --features local-engine --all-targets -- -D warnings
       - name: Build tiny random-weight GGUF for the llama engine tests
         run: |
           python3 -m pip install --quiet "numpy<3"
@@ -86,8 +89,25 @@ jobs:
           echo "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  $RUNNER_TEMP/sv-dl/sv.tar.bz2" | sha256sum -c -
           tar xjf "$RUNNER_TEMP/sv-dl/sv.tar.bz2" -C "$RUNNER_TEMP/sensevoice" --strip-components=1
           rm -rf "$RUNNER_TEMP/sv-dl"
-      - name: Point the speech tests at the model
-        run: echo "SENSEVOICE_DIR=$RUNNER_TEMP/sensevoice" >> "$GITHUB_ENV"
+      - name: Cache streaming recognition model
+        id: xasr-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xasr
+          key: xasr-480ms-int8-2026-06-05-fa5f63d6
+      - name: Fetch streaming recognition model (x-asr zh-en 480 ms, int8, 2026-06-05)
+        if: steps.xasr-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/xasr-dl" "$RUNNER_TEMP/xasr"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xasr-dl/xasr.tar.bz2" \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2
+          echo "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74  $RUNNER_TEMP/xasr-dl/xasr.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/xasr-dl/xasr.tar.bz2" -C "$RUNNER_TEMP/xasr" --strip-components=1
+          rm -rf "$RUNNER_TEMP/xasr-dl"
+      - name: Point the speech tests at the models
+        run: |
+          echo "SENSEVOICE_DIR=$RUNNER_TEMP/sensevoice" >> "$GITHUB_ENV"
+          echo "STREAMING_ASR_DIR=$RUNNER_TEMP/xasr" >> "$GITHUB_ENV"
       - name: Run Workspace Unit & Multi-Device E2E Sync Tests
         run: cargo test --workspace
       - name: Smoke-test li-bench (translation on the tiny model, recognition on SenseVoice)
@@ -99,6 +119,10 @@ jobs:
             --wav android/app/src/main/assets/test_zh.wav --vad android/app/src/main/assets/silero_vad.onnx \
             --threads 2 --json "$RUNNER_TEMP/asr.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); r=d['results']; assert r and all(x['text'] for x in r), d" "$RUNNER_TEMP/asr.json"
+          cargo run --release -p li-bench -- fluid --model "$LI_TINY_GGUF" --xasr "$STREAMING_ASR_DIR" \
+            --lib-dir "$SHERPA_ONNX_LIB" --wav android/app/src/main/assets/test_zh.wav \
+            --vad android/app/src/main/assets/silero_vad.onnx --speed 4 --threads 2 --json "$RUNNER_TEMP/fluid.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['sentences'] >= 1 and d['src_ms']['median'] is not None, {k: v for k, v in d.items() if k != 'events'}" "$RUNNER_TEMP/fluid.json"
       - name: Verify UniFFI Swift & Kotlin Binding Generation
         run: |
           cargo build -p core-ffi
@@ -109,6 +133,26 @@ jobs:
           cargo run -p core-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/liblocal_interpreter_core.so \
             --language kotlin --out-dir target/ci-uniffi/kotlin
+      # The runner's default JDK (25 on ubuntu-26.04) is newer than Gradle 8.14 supports.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: Run a fluid session through the Kotlin bindings (JVM + JNA, local-engine feature)
+        run: |
+          cargo build -p core-ffi --features local-engine
+          rm -rf target/ci-uniffi/kotlin-engine
+          cargo run -p core-ffi --features local-engine --bin uniffi-bindgen -- generate \
+            --library target/debug/liblocal_interpreter_core.so \
+            --language kotlin --out-dir target/ci-uniffi/kotlin-engine
+          cd core/crates/core-ffi/tests/kotlin
+          UNIFFI_KOTLIN_DIR="$GITHUB_WORKSPACE/target/ci-uniffi/kotlin-engine" \
+          CORE_LIB_DIR="$GITHUB_WORKSPACE/target/debug" \
+          APP_ASSETS="$GITHUB_WORKSPACE/android/app/src/main/assets" \
+          CI_REQUIRE_MODELS=1 gradle test --no-daemon
 
   li-bench-android:
     name: li-bench for Android arm64 (Rust llama engine)

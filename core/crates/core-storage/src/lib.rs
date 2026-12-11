@@ -3,6 +3,7 @@
 
 pub mod legacy;
 pub mod materials;
+pub mod speakers;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1426,6 +1427,16 @@ fn init_schema(conn: &Connection) -> Result<()> {
             page INTEGER NOT NULL DEFAULT 1,
             text TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS speakers (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT '#4fd1a5',
+            embedding BLOB,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_speakers_session ON speakers(session_id);
 
         CREATE INDEX IF NOT EXISTS idx_bookmarks_updated ON bookmarks(updated_at);
         CREATE INDEX IF NOT EXISTS idx_summaries_session ON summaries(session_id);

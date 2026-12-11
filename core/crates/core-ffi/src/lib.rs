@@ -16,6 +16,7 @@ use core_model::{
 use core_pipeline::{export_session_markdown, looks_like_question, PipelineCoordinator};
 use core_storage::legacy::import_legacy_db;
 use core_storage::materials::CourseMaterial;
+use core_storage::speakers::Speaker;
 use core_storage::Store;
 use core_sync::{CloudRunTransport, FolderTransport, GcsS3Transport, SyncManager, SyncStats};
 use thiserror::Error;
@@ -23,6 +24,9 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 uniffi::setup_scaffolding!();
+
+#[cfg(feature = "local-engine")]
+pub mod engine;
 
 #[derive(Debug, Error, uniffi::Error)]
 pub enum CoreError {
@@ -297,6 +301,33 @@ pub struct FfiMigrationSummary {
     pub segments: u64,
     pub glossary: u64,
     pub bookmarks: u64,
+    pub questions: u64,
+    pub summaries: u64,
+    pub speakers: u64,
+    pub materials: u64,
+    pub quizzes: u64,
+}
+
+/// A speaker of a session (Android speaker separation). Segments carry the label.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpeaker {
+    pub id: String,
+    pub session_id: String,
+    pub label: String,
+    pub color: String,
+    pub embedding: Vec<f32>,
+}
+
+impl From<Speaker> for FfiSpeaker {
+    fn from(s: Speaker) -> Self {
+        Self {
+            id: s.id,
+            session_id: s.session_id,
+            label: s.label,
+            color: s.color,
+            embedding: s.embedding,
+        }
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -715,7 +746,39 @@ impl InterpreterCore {
             segments: rep.segments as u64,
             glossary: rep.glossary as u64,
             bookmarks: rep.bookmarks as u64,
+            questions: rep.questions as u64,
+            summaries: rep.summaries as u64,
+            speakers: rep.speakers as u64,
+            materials: rep.materials as u64,
+            quizzes: rep.quizzes as u64,
         })
+    }
+
+    pub fn add_speaker(
+        &self,
+        session_id: String,
+        label: String,
+        color: String,
+        embedding: Vec<f32>,
+    ) -> Result<FfiSpeaker, CoreError> {
+        Ok(self
+            .store
+            .add_speaker(&session_id, &label, &color, &embedding)?
+            .into())
+    }
+
+    pub fn list_speakers(&self, session_id: String) -> Result<Vec<FfiSpeaker>, CoreError> {
+        Ok(self
+            .store
+            .list_speakers(&session_id)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Renames a speaker and relabels its segments in that session.
+    pub fn rename_speaker(&self, speaker_id: String, label: String) -> Result<FfiSpeaker, CoreError> {
+        Ok(self.store.rename_speaker(&speaker_id, &label)?.into())
     }
 
     /// Translate and persist a recognized utterance using the configured OpenAI-compatible/local LLM endpoint.

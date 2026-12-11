@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-compile the li-bench speed test (Rust translation + speech engines) for Android arm64-v8a and stage
-# everything the tablet needs in one folder:
+# Cross-compile the li-bench speed test (Rust translation + speech engines) and the Rust core library for
+# Android arm64-v8a, and stage everything the tablet needs in one folder:
 #
 #   dist/li-bench-android/
 #     li-bench                     the test program
+#     liblocal_interpreter_core.so the Rust core with the on-device engines (core-ffi, feature local-engine)
+#     kotlin/                      its UniFFI Kotlin bindings (package uniffi.local_interpreter_core, needs JNA)
 #     libllama.so libggml*.so      llama.cpp, including every CPU variant (dotprod / i8mm / sve ...)
 #     libc++_shared.so             C++ runtime from the NDK
 #     libsherpa-onnx-c-api.so      speech recognition (sherpa-onnx v2.0.1, the same files the app
@@ -65,6 +67,21 @@ cargo build --target aarch64-linux-android --release -p li-bench \
 
 cp target/aarch64-linux-android/release/li-bench "$OUT_DIR/"
 
+echo "==> Building the Rust core library (core-ffi + local engines) for arm64-v8a..."
+cargo build --target aarch64-linux-android --release -p core-ffi --lib --features local-engine
+cp target/aarch64-linux-android/release/liblocal_interpreter_core.so "$OUT_DIR/"
+# Kotlin bindings, read from the Android library itself (library mode), so they match it exactly.
+cargo run --release -p core-ffi --bin uniffi-bindgen -- generate \
+  --library "$OUT_DIR/liblocal_interpreter_core.so" --language kotlin --out-dir "$OUT_DIR/kotlin"
+[[ -f "$OUT_DIR/kotlin/uniffi/local_interpreter_core/local_interpreter_core.kt" ]] || {
+  echo "Kotlin bindings were not generated" >&2
+  exit 1
+}
+grep -q "class LocalEngine" "$OUT_DIR/kotlin/uniffi/local_interpreter_core/local_interpreter_core.kt" || {
+  echo "Kotlin bindings lack LocalEngine: was the local-engine feature built?" >&2
+  exit 1
+}
+
 # llama.cpp's shared libraries live in llama-sys's build-script output folder. Cargo reports that
 # folder in its JSON messages even when the build was cached, so this works on repeat runs too.
 LLAMA_OUT=$(python3 - "$CARGO_JSON" <<'PY'
@@ -122,17 +139,19 @@ cat > "$OUT_DIR/run.sh" <<'EOF'
 # Usage (on the device):
 #   sh run.sh --model /data/local/tmp/li/model.gguf [options]      translation speed
 #   sh run.sh asr --sensevoice /data/local/tmp/li/sensevoice [options]  speech recognition speed
+#   sh run.sh fluid --model ... --xasr /data/local/tmp/li/xasr [options]   live fluid pipeline
 DIR=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-if [ "$1" = "asr" ]; then
+if [ "$1" = "asr" ] || [ "$1" = "fluid" ]; then
+  MODE="$1"
   shift
-  exec "$DIR/li-bench" asr --lib-dir "$DIR" "$@"
+  exec "$DIR/li-bench" "$MODE" --lib-dir "$DIR" "$@"
 fi
 exec "$DIR/li-bench" --lib-dir "$DIR" "$@"
 EOF
 chmod +x "$OUT_DIR/li-bench" "$OUT_DIR/run.sh"
 
-for lib in libllama.so libggml.so libggml-base.so libsherpa-onnx-c-api.so libonnxruntime.so; do
+for lib in libllama.so libggml.so libggml-base.so libsherpa-onnx-c-api.so libonnxruntime.so liblocal_interpreter_core.so; do
   [[ -f "$OUT_DIR/$lib" ]] || { echo "missing $lib in $OUT_DIR" >&2; exit 1; }
 done
 if ! ls "$OUT_DIR"/libggml-cpu*.so >/dev/null 2>&1; then

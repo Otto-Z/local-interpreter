@@ -12,7 +12,15 @@ name = "local_interpreter_core"
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
+[features]
+# On-device engines (llama.cpp + sherpa-onnx) and the fluid session, for the Android app and
+# later the Mac app. Off by default so the Mac build keeps using its external servers for now.
+local-engine = ["dep:core-asr", "dep:core-llama", "dep:core-realtime"]
+
 [dependencies]
+core-asr = { workspace = true, optional = true }
+core-llama = { workspace = true, optional = true }
+core-realtime = { workspace = true, optional = true }
 core-dsp.workspace = true
 core-inference.workspace = true
 core-model.workspace = true

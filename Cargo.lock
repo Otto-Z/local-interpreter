@@ -496,10 +496,13 @@ version = "0.1.0"
 name = "core-ffi"
 version = "0.1.0"
 dependencies = [
+ "core-asr",
  "core-dsp",
  "core-inference",
+ "core-llama",
  "core-model",
  "core-pipeline",
+ "core-realtime",
  "core-storage",
  "core-sync",
  "serde_json",
@@ -532,6 +535,10 @@ dependencies = [
  "tokio-util",
  "tracing",
 ]
+
+[[package]]
+name = "core-live"
+version = "0.1.0"
 
 [[package]]
 name = "core-llama"
@@ -571,6 +578,16 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "core-realtime"
+version = "0.1.0"
+dependencies = [
+ "core-asr",
+ "core-live",
+ "core-llama",
+ "libc",
 ]
 
 [[package]]
@@ -1171,6 +1188,7 @@ version = "0.1.0"
 dependencies = [
  "core-asr",
  "core-llama",
+ "core-realtime",
  "serde_json",
  "tracing-subscriber",
 ]

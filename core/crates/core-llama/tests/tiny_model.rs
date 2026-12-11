@@ -5,9 +5,17 @@
 //! only print a notice, so a plain `cargo test --workspace` needs no model.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use core_llama::{ChatPrompt, GenerateParams, LlamaModel, ModelConfig, PromptFormat};
+use core_llama::{
+    ChatPrompt, GenerateOptions, GenerateParams, LlamaModel, ModelConfig, PromptFormat,
+};
+
+/// Tests that generate share one KV cache, and some assert on its reuse: run them one at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn model() -> Option<&'static LlamaModel> {
     static MODEL: OnceLock<Option<LlamaModel>> = OnceLock::new();
@@ -39,6 +47,7 @@ macro_rules! need_model {
 #[test]
 fn generation_cache_cancel_and_background() {
     let m = need_model!();
+    let _serial = serial();
     let info = m.info();
     assert_eq!(
         info.prompt_format,
@@ -161,4 +170,159 @@ fn system_message_goes_through_the_template() {
         "{text}"
     );
     assert!(text.ends_with("<|im_start|>assistant\n"), "{text}");
+}
+
+#[test]
+fn guessed_tokens_never_change_greedy_output() {
+    let m = need_model!();
+    let _serial = serial();
+    let params = GenerateParams {
+        max_tokens: 40,
+        temperature: 0.0,
+    };
+    let prompt = ChatPrompt::user("将以下文本翻译为英语：\n\n需求曲线向右移动时，价格会上升。");
+    let plain = m.generate(&prompt, &params, &mut |_| {}).unwrap();
+    assert!(plain.stats.generated_tokens > 10, "{:?}", plain.stats);
+    assert_eq!(plain.stats.draft_checked, 0);
+    assert_eq!(
+        plain.stats.decode_steps + 1,
+        plain.stats.generated_tokens.max(1)
+    );
+
+    let run_tokens = |draft_tokens: &[i32], max_draft: usize| {
+        let mut streamed = String::new();
+        let g = m
+            .generate_with(
+                &prompt,
+                &params,
+                &GenerateOptions {
+                    draft_tokens,
+                    max_draft,
+                    ..Default::default()
+                },
+                &mut |p| streamed.push_str(p),
+            )
+            .unwrap();
+        assert_eq!(streamed, g.text);
+        assert_eq!(g.tokens.len(), g.stats.generated_tokens);
+        g
+    };
+    let run = |draft: &str, max_draft: usize| {
+        let mut streamed = String::new();
+        let g = m
+            .generate_with(
+                &prompt,
+                &params,
+                &GenerateOptions {
+                    draft,
+                    max_draft,
+                    ..Default::default()
+                },
+                &mut |p| streamed.push_str(p),
+            )
+            .unwrap();
+        assert_eq!(streamed, g.text);
+        g
+    };
+
+    // The exact output as the guess: same tokens, most of them taken from the guess, in far
+    // fewer decode calls.
+    let exact = run_tokens(&plain.tokens, 0);
+    assert_eq!(exact.tokens, plain.tokens);
+    assert_eq!(exact.text, plain.text);
+    assert!(
+        exact.stats.draft_accepted * 2 >= plain.stats.generated_tokens,
+        "{:?}",
+        exact.stats
+    );
+    assert!(
+        exact.stats.decode_steps * 3 < plain.stats.decode_steps,
+        "{:?}",
+        exact.stats
+    );
+    assert_eq!(run_tokens(&plain.tokens, 1).tokens, plain.tokens);
+
+    // A guess that is right only in places (a token dropped, one inserted, a wrong tail).
+    let n = plain.tokens.len();
+    let mut patched = plain.tokens.clone();
+    patched.remove(n / 3);
+    patched.insert(n / 2, 12345);
+    patched.truncate(n - 4);
+    patched.extend([1, 2, 3, 4, 5, 6]);
+    let p = run_tokens(&patched, 4);
+    assert_eq!(p.tokens, plain.tokens);
+    assert!(p.stats.draft_accepted > 0);
+    assert!(p.stats.draft_accepted < p.stats.draft_checked);
+
+    // Text guesses (re-tokenised) and unrelated guesses: same output either way.
+    assert_eq!(run(&plain.text, 0).text, plain.text);
+    assert_eq!(
+        run("完全不相关的猜测内容 something else entirely", 0).text,
+        plain.text
+    );
+
+    // Guesses are ignored when sampling.
+    let sampled = m
+        .generate_with(
+            &prompt,
+            &GenerateParams {
+                max_tokens: 8,
+                temperature: 0.8,
+            },
+            &GenerateOptions {
+                draft: &plain.text,
+                ..Default::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(sampled.stats.draft_checked, 0);
+}
+
+#[test]
+fn assistant_prefix_is_prompt_not_output() {
+    let m = need_model!();
+    let _serial = serial();
+    let params = GenerateParams {
+        max_tokens: 12,
+        temperature: 0.0,
+    };
+    let prompt = ChatPrompt::user("将以下文本翻译为英语：\n\nThe price ceiling is binding.");
+    let bare = m.generate(&prompt, &params, &mut |_| {}).unwrap();
+    let prefixed = m
+        .generate_with(
+            &prompt,
+            &params,
+            &GenerateOptions {
+                assistant_prefix: "价格上限",
+                ..Default::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(prefixed.stats.prefix_tokens > 0);
+    assert_eq!(
+        prefixed.stats.prompt_tokens,
+        bare.stats.prompt_tokens + prefixed.stats.prefix_tokens
+    );
+    assert!(!prefixed.text.starts_with("价格上限"));
+
+    // Extending the prefix reuses everything up to the old prefix from the KV cache.
+    let longer = m
+        .generate_with(
+            &prompt,
+            &params,
+            &GenerateOptions {
+                assistant_prefix: "价格上限是有约束力的",
+                ..Default::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(
+        longer.stats.reused_tokens + 1 >= prefixed.stats.prompt_tokens,
+        "{:?} vs {:?}",
+        longer.stats,
+        prefixed.stats
+    );
 }

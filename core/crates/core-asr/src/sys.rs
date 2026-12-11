@@ -4,6 +4,138 @@
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineTransducerModelConfig {
+    pub encoder: *const ::std::os::raw::c_char,
+    pub decoder: *const ::std::os::raw::c_char,
+    pub joiner: *const ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineTransducerModelConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineTransducerModelConfig>() - 24usize];
+    ["Alignment of SherpaOnnxOnlineTransducerModelConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineTransducerModelConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineTransducerModelConfig::encoder"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineTransducerModelConfig, encoder) - 0usize];
+    ["Offset of field: SherpaOnnxOnlineTransducerModelConfig::decoder"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineTransducerModelConfig, decoder) - 8usize];
+    ["Offset of field: SherpaOnnxOnlineTransducerModelConfig::joiner"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineTransducerModelConfig, joiner) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineParaformerModelConfig {
+    pub encoder: *const ::std::os::raw::c_char,
+    pub decoder: *const ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineParaformerModelConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineParaformerModelConfig>() - 16usize];
+    ["Alignment of SherpaOnnxOnlineParaformerModelConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineParaformerModelConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineParaformerModelConfig::encoder"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineParaformerModelConfig, encoder) - 0usize];
+    ["Offset of field: SherpaOnnxOnlineParaformerModelConfig::decoder"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineParaformerModelConfig, decoder) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineZipformer2CtcModelConfig {
+    pub model: *const ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineZipformer2CtcModelConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineZipformer2CtcModelConfig>() - 8usize];
+    ["Alignment of SherpaOnnxOnlineZipformer2CtcModelConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineZipformer2CtcModelConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineZipformer2CtcModelConfig::model"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineZipformer2CtcModelConfig, model) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineNemoCtcModelConfig {
+    pub model: *const ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineNemoCtcModelConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineNemoCtcModelConfig>() - 8usize];
+    ["Alignment of SherpaOnnxOnlineNemoCtcModelConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineNemoCtcModelConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineNemoCtcModelConfig::model"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineNemoCtcModelConfig, model) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineToneCtcModelConfig {
+    pub model: *const ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineToneCtcModelConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineToneCtcModelConfig>() - 8usize];
+    ["Alignment of SherpaOnnxOnlineToneCtcModelConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineToneCtcModelConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineToneCtcModelConfig::model"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineToneCtcModelConfig, model) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineModelConfig {
+    pub transducer: SherpaOnnxOnlineTransducerModelConfig,
+    pub paraformer: SherpaOnnxOnlineParaformerModelConfig,
+    pub zipformer2_ctc: SherpaOnnxOnlineZipformer2CtcModelConfig,
+    pub tokens: *const ::std::os::raw::c_char,
+    pub num_threads: i32,
+    pub provider: *const ::std::os::raw::c_char,
+    pub debug: i32,
+    pub model_type: *const ::std::os::raw::c_char,
+    pub modeling_unit: *const ::std::os::raw::c_char,
+    pub bpe_vocab: *const ::std::os::raw::c_char,
+    pub tokens_buf: *const ::std::os::raw::c_char,
+    pub tokens_buf_size: i32,
+    pub nemo_ctc: SherpaOnnxOnlineNemoCtcModelConfig,
+    pub t_one_ctc: SherpaOnnxOnlineToneCtcModelConfig,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineModelConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineModelConfig>() - 136usize];
+    ["Alignment of SherpaOnnxOnlineModelConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineModelConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::transducer"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, transducer) - 0usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::paraformer"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, paraformer) - 24usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::zipformer2_ctc"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, zipformer2_ctc) - 40usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::tokens"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, tokens) - 48usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::num_threads"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, num_threads) - 56usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::provider"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, provider) - 64usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::debug"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, debug) - 72usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::model_type"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, model_type) - 80usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::modeling_unit"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, modeling_unit) - 88usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::bpe_vocab"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, bpe_vocab) - 96usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::tokens_buf"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, tokens_buf) - 104usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::tokens_buf_size"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, tokens_buf_size) - 112usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::nemo_ctc"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, nemo_ctc) - 120usize];
+    ["Offset of field: SherpaOnnxOnlineModelConfig::t_one_ctc"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineModelConfig, t_one_ctc) - 128usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct SherpaOnnxFeatureConfig {
     pub sample_rate: i32,
     pub feature_dim: i32,
@@ -17,6 +149,23 @@ const _: () = {
         [::std::mem::offset_of!(SherpaOnnxFeatureConfig, sample_rate) - 0usize];
     ["Offset of field: SherpaOnnxFeatureConfig::feature_dim"]
         [::std::mem::offset_of!(SherpaOnnxFeatureConfig, feature_dim) - 4usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineCtcFstDecoderConfig {
+    pub graph: *const ::std::os::raw::c_char,
+    pub max_active: i32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineCtcFstDecoderConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineCtcFstDecoderConfig>() - 16usize];
+    ["Alignment of SherpaOnnxOnlineCtcFstDecoderConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineCtcFstDecoderConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineCtcFstDecoderConfig::graph"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineCtcFstDecoderConfig, graph) - 0usize];
+    ["Offset of field: SherpaOnnxOnlineCtcFstDecoderConfig::max_active"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineCtcFstDecoderConfig, max_active) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -55,6 +204,110 @@ const _: () = {
     ["Offset of field: SherpaOnnxHomophoneReplacerConfig::rule_fsts"]
         [::std::mem::offset_of!(SherpaOnnxHomophoneReplacerConfig, rule_fsts) - 16usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineRecognizerConfig {
+    pub feat_config: SherpaOnnxFeatureConfig,
+    pub model_config: SherpaOnnxOnlineModelConfig,
+    pub decoding_method: *const ::std::os::raw::c_char,
+    pub max_active_paths: i32,
+    pub enable_endpoint: i32,
+    pub rule1_min_trailing_silence: f32,
+    pub rule2_min_trailing_silence: f32,
+    pub rule3_min_utterance_length: f32,
+    pub hotwords_file: *const ::std::os::raw::c_char,
+    pub hotwords_score: f32,
+    pub ctc_fst_decoder_config: SherpaOnnxOnlineCtcFstDecoderConfig,
+    pub rule_fsts: *const ::std::os::raw::c_char,
+    pub rule_fars: *const ::std::os::raw::c_char,
+    pub blank_penalty: f32,
+    pub hotwords_buf: *const ::std::os::raw::c_char,
+    pub hotwords_buf_size: i32,
+    pub hr: SherpaOnnxHomophoneReplacerConfig,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineRecognizerConfig"]
+        [::std::mem::size_of::<SherpaOnnxOnlineRecognizerConfig>() - 272usize];
+    ["Alignment of SherpaOnnxOnlineRecognizerConfig"]
+        [::std::mem::align_of::<SherpaOnnxOnlineRecognizerConfig>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::feat_config"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, feat_config) - 0usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::model_config"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, model_config) - 8usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::decoding_method"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, decoding_method) - 144usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::max_active_paths"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, max_active_paths) - 152usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::enable_endpoint"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, enable_endpoint) - 156usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::rule1_min_trailing_silence"][::std::mem::offset_of!(
+        SherpaOnnxOnlineRecognizerConfig,
+        rule1_min_trailing_silence
+    ) - 160usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::rule2_min_trailing_silence"][::std::mem::offset_of!(
+        SherpaOnnxOnlineRecognizerConfig,
+        rule2_min_trailing_silence
+    ) - 164usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::rule3_min_utterance_length"][::std::mem::offset_of!(
+        SherpaOnnxOnlineRecognizerConfig,
+        rule3_min_utterance_length
+    ) - 168usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::hotwords_file"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, hotwords_file) - 176usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::hotwords_score"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, hotwords_score) - 184usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::ctc_fst_decoder_config"][::std::mem::offset_of!(
+        SherpaOnnxOnlineRecognizerConfig,
+        ctc_fst_decoder_config
+    ) - 192usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::rule_fsts"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, rule_fsts) - 208usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::rule_fars"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, rule_fars) - 216usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::blank_penalty"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, blank_penalty) - 224usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::hotwords_buf"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, hotwords_buf) - 232usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::hotwords_buf_size"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, hotwords_buf_size) - 240usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerConfig::hr"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerConfig, hr) - 248usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SherpaOnnxOnlineRecognizerResult {
+    pub text: *const ::std::os::raw::c_char,
+    pub tokens: *const ::std::os::raw::c_char,
+    pub tokens_arr: *const *const ::std::os::raw::c_char,
+    pub timestamps: *mut f32,
+    pub count: i32,
+    pub json: *const ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SherpaOnnxOnlineRecognizerResult"]
+        [::std::mem::size_of::<SherpaOnnxOnlineRecognizerResult>() - 48usize];
+    ["Alignment of SherpaOnnxOnlineRecognizerResult"]
+        [::std::mem::align_of::<SherpaOnnxOnlineRecognizerResult>() - 8usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerResult::text"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerResult, text) - 0usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerResult::tokens"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerResult, tokens) - 8usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerResult::tokens_arr"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerResult, tokens_arr) - 16usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerResult::timestamps"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerResult, timestamps) - 24usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerResult::count"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerResult, count) - 32usize];
+    ["Offset of field: SherpaOnnxOnlineRecognizerResult::json"]
+        [::std::mem::offset_of!(SherpaOnnxOnlineRecognizerResult, json) - 40usize];
+};
+#[repr(C)]
+#[derive(Debug)]
+pub struct SherpaOnnxOnlineRecognizer {
+    _unused: [u8; 0],
+}
 #[repr(C)]
 #[derive(Debug)]
 pub struct SherpaOnnxOnlineStream {
@@ -817,12 +1070,40 @@ pub struct SherpaOnnxApi {
     pub SherpaOnnxGetVersionStr: unsafe extern "C" fn() -> *const ::std::os::raw::c_char,
     pub SherpaOnnxGetGitSha1: unsafe extern "C" fn() -> *const ::std::os::raw::c_char,
     pub SherpaOnnxGetGitDate: unsafe extern "C" fn() -> *const ::std::os::raw::c_char,
+    pub SherpaOnnxCreateOnlineRecognizer: unsafe extern "C" fn(
+        config: *const SherpaOnnxOnlineRecognizerConfig,
+    )
+        -> *const SherpaOnnxOnlineRecognizer,
+    pub SherpaOnnxDestroyOnlineRecognizer:
+        unsafe extern "C" fn(recognizer: *const SherpaOnnxOnlineRecognizer),
+    pub SherpaOnnxCreateOnlineStream: unsafe extern "C" fn(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+    ) -> *const SherpaOnnxOnlineStream,
     pub SherpaOnnxDestroyOnlineStream: unsafe extern "C" fn(stream: *const SherpaOnnxOnlineStream),
     pub SherpaOnnxOnlineStreamAcceptWaveform: unsafe extern "C" fn(
         stream: *const SherpaOnnxOnlineStream,
         sample_rate: i32,
         samples: *const f32,
         n: i32,
+    ),
+    pub SherpaOnnxIsOnlineStreamReady: unsafe extern "C" fn(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> i32,
+    pub SherpaOnnxDecodeOnlineStream: unsafe extern "C" fn(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ),
+    pub SherpaOnnxGetOnlineStreamResult:
+        unsafe extern "C" fn(
+            recognizer: *const SherpaOnnxOnlineRecognizer,
+            stream: *const SherpaOnnxOnlineStream,
+        ) -> *const SherpaOnnxOnlineRecognizerResult,
+    pub SherpaOnnxDestroyOnlineRecognizerResult:
+        unsafe extern "C" fn(r: *const SherpaOnnxOnlineRecognizerResult),
+    pub SherpaOnnxOnlineStreamReset: unsafe extern "C" fn(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
     ),
     pub SherpaOnnxOnlineStreamInputFinished:
         unsafe extern "C" fn(stream: *const SherpaOnnxOnlineStream),
@@ -924,11 +1205,35 @@ impl SherpaOnnxApi {
             .map(|sym| *sym)?;
         let SherpaOnnxGetGitSha1 = __library.get(b"SherpaOnnxGetGitSha1\0").map(|sym| *sym)?;
         let SherpaOnnxGetGitDate = __library.get(b"SherpaOnnxGetGitDate\0").map(|sym| *sym)?;
+        let SherpaOnnxCreateOnlineRecognizer = __library
+            .get(b"SherpaOnnxCreateOnlineRecognizer\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxDestroyOnlineRecognizer = __library
+            .get(b"SherpaOnnxDestroyOnlineRecognizer\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxCreateOnlineStream = __library
+            .get(b"SherpaOnnxCreateOnlineStream\0")
+            .map(|sym| *sym)?;
         let SherpaOnnxDestroyOnlineStream = __library
             .get(b"SherpaOnnxDestroyOnlineStream\0")
             .map(|sym| *sym)?;
         let SherpaOnnxOnlineStreamAcceptWaveform = __library
             .get(b"SherpaOnnxOnlineStreamAcceptWaveform\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxIsOnlineStreamReady = __library
+            .get(b"SherpaOnnxIsOnlineStreamReady\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxDecodeOnlineStream = __library
+            .get(b"SherpaOnnxDecodeOnlineStream\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxGetOnlineStreamResult = __library
+            .get(b"SherpaOnnxGetOnlineStreamResult\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxDestroyOnlineRecognizerResult = __library
+            .get(b"SherpaOnnxDestroyOnlineRecognizerResult\0")
+            .map(|sym| *sym)?;
+        let SherpaOnnxOnlineStreamReset = __library
+            .get(b"SherpaOnnxOnlineStreamReset\0")
             .map(|sym| *sym)?;
         let SherpaOnnxOnlineStreamInputFinished = __library
             .get(b"SherpaOnnxOnlineStreamInputFinished\0")
@@ -1016,8 +1321,16 @@ impl SherpaOnnxApi {
             SherpaOnnxGetVersionStr,
             SherpaOnnxGetGitSha1,
             SherpaOnnxGetGitDate,
+            SherpaOnnxCreateOnlineRecognizer,
+            SherpaOnnxDestroyOnlineRecognizer,
+            SherpaOnnxCreateOnlineStream,
             SherpaOnnxDestroyOnlineStream,
             SherpaOnnxOnlineStreamAcceptWaveform,
+            SherpaOnnxIsOnlineStreamReady,
+            SherpaOnnxDecodeOnlineStream,
+            SherpaOnnxGetOnlineStreamResult,
+            SherpaOnnxDestroyOnlineRecognizerResult,
+            SherpaOnnxOnlineStreamReset,
             SherpaOnnxOnlineStreamInputFinished,
             SherpaOnnxCreateOfflineRecognizer,
             SherpaOnnxDestroyOfflineRecognizer,
@@ -1056,6 +1369,24 @@ impl SherpaOnnxApi {
     pub unsafe fn SherpaOnnxGetGitDate(&self) -> *const ::std::os::raw::c_char {
         (self.SherpaOnnxGetGitDate)()
     }
+    pub unsafe fn SherpaOnnxCreateOnlineRecognizer(
+        &self,
+        config: *const SherpaOnnxOnlineRecognizerConfig,
+    ) -> *const SherpaOnnxOnlineRecognizer {
+        (self.SherpaOnnxCreateOnlineRecognizer)(config)
+    }
+    pub unsafe fn SherpaOnnxDestroyOnlineRecognizer(
+        &self,
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+    ) {
+        (self.SherpaOnnxDestroyOnlineRecognizer)(recognizer)
+    }
+    pub unsafe fn SherpaOnnxCreateOnlineStream(
+        &self,
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+    ) -> *const SherpaOnnxOnlineStream {
+        (self.SherpaOnnxCreateOnlineStream)(recognizer)
+    }
     pub unsafe fn SherpaOnnxDestroyOnlineStream(&self, stream: *const SherpaOnnxOnlineStream) {
         (self.SherpaOnnxDestroyOnlineStream)(stream)
     }
@@ -1067,6 +1398,40 @@ impl SherpaOnnxApi {
         n: i32,
     ) {
         (self.SherpaOnnxOnlineStreamAcceptWaveform)(stream, sample_rate, samples, n)
+    }
+    pub unsafe fn SherpaOnnxIsOnlineStreamReady(
+        &self,
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> i32 {
+        (self.SherpaOnnxIsOnlineStreamReady)(recognizer, stream)
+    }
+    pub unsafe fn SherpaOnnxDecodeOnlineStream(
+        &self,
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) {
+        (self.SherpaOnnxDecodeOnlineStream)(recognizer, stream)
+    }
+    pub unsafe fn SherpaOnnxGetOnlineStreamResult(
+        &self,
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> *const SherpaOnnxOnlineRecognizerResult {
+        (self.SherpaOnnxGetOnlineStreamResult)(recognizer, stream)
+    }
+    pub unsafe fn SherpaOnnxDestroyOnlineRecognizerResult(
+        &self,
+        r: *const SherpaOnnxOnlineRecognizerResult,
+    ) {
+        (self.SherpaOnnxDestroyOnlineRecognizerResult)(r)
+    }
+    pub unsafe fn SherpaOnnxOnlineStreamReset(
+        &self,
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) {
+        (self.SherpaOnnxOnlineStreamReset)(recognizer, stream)
     }
     pub unsafe fn SherpaOnnxOnlineStreamInputFinished(
         &self,

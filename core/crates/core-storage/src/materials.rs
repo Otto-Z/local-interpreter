@@ -75,6 +75,50 @@ impl Store {
         })
     }
 
+    /// Stores a material under a given id, replacing any earlier copy and its chunks (idempotent;
+    /// used by the legacy importer). Chunk ids derive from the material id and the chunk's position.
+    pub fn import_material(
+        &self,
+        material: &CourseMaterial,
+        chunks: &[(u32, String)],
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM material_chunks WHERE material_id = ?1",
+            [&material.id],
+        )?;
+        tx.execute(
+            "INSERT INTO materials(id, course_id, name, path, page_count, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                course_id=excluded.course_id, name=excluded.name, path=excluded.path,
+                page_count=excluded.page_count, created_at=excluded.created_at",
+            params![
+                material.id,
+                material.course_id,
+                material.name,
+                material.path,
+                material.page_count,
+                material.created_at
+            ],
+        )?;
+        for (i, (page, text)) in chunks.iter().enumerate() {
+            let id = uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                format!("{}:chunk:{i}", material.id).as_bytes(),
+            )
+            .to_string();
+            tx.execute(
+                "INSERT INTO material_chunks(id, material_id, course_id, page, text)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![id, material.id, material.course_id, *page, text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_materials(&self, course_id: &str) -> Result<Vec<CourseMaterial>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(

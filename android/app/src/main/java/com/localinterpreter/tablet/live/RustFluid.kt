@@ -1,12 +1,11 @@
 package com.localinterpreter.tablet.live
 
 /**
- * 仅调试包：把流体模式整条流程（流式识别、切句、句末识别、增量翻译、整句重译）交给 Rust 核心
- * （core-ffi 的 LocalEngine），用来和 App 自己的 Kotlin 流程在平板上同条件对比。
+ * 流体模式整条流程（流式识别、切句、句末识别、增量翻译、整句重译）交给 Rust 核心（core-ffi 的 LocalEngine）。
  *
- * 实现 [RustFluidImpl] 调用 UniFFI 生成的 `uniffi.local_interpreter_core`，只在用 `-PrustCore=<目录>` 编的调试包里才有
- * （目录是 scripts/build_li_bench_android.sh 的输出，里面有 liblocal_interpreter_core.so 和 kotlin/ 绑定）。
- * 这里只定接口、用反射找实现，所以不带 Rust 核心的包照样能编、能跑。
+ * 实现 [RustFluidImpl] 调用 UniFFI 生成的 `uniffi.local_interpreter_core`（JNA）。liblocal_interpreter_core.so 和
+ * 绑定在构建时由 scripts/build_android_core.sh 编出来（Gradle 任务 buildRustCore），每个包都带。
+ * LiveController 只通过这几个接口用它，事件的处理（界面、写库、日志）在 LiveController 里。
  */
 interface RustFluidEvents {
     /** 这句到现在的流式原文。 */
@@ -72,12 +71,15 @@ interface RustFluidEngine {
 }
 
 object RustFluid {
-    /** null = 这个包没带 Rust 核心（编的时候没给 -PrustCore）。 */
+    /**
+     * null = Rust 核心用不了（类或 JNA 缺失）。原生库在第一次 [RustFluidEngine.load] 时才加载，那里的失败由调用方处理。
+     */
     val engine: RustFluidEngine? by lazy {
-        runCatching {
-            Class.forName("com.localinterpreter.tablet.live.RustFluidImpl")
-                .getDeclaredConstructor().newInstance() as RustFluidEngine
-        }.getOrNull()
+        try {
+            RustFluidImpl()
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     /** 课程术语表文本（「术语→译名；术语→译名」，也认 =>）拆成条目。 */

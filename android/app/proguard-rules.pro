@@ -13,3 +13,10 @@
 -dontwarn org.bouncycastle.**
 -dontwarn javax.**
 -dontwarn java.awt.**
+
+# Rust core: the UniFFI Kotlin bindings call liblocal_interpreter_core.so through JNA, which finds
+# structures, their fields and callback methods by reflection.
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class uniffi.local_interpreter_core.** { *; }
+-dontwarn com.sun.jna.**

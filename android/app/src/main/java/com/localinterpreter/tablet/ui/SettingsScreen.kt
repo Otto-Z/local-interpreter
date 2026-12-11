@@ -1354,6 +1354,15 @@ fun SettingsScreen(
                                                     checked = fluidOn,
                                                     onChange = { v -> app.live.fluidDebug.value = v },
                                                 )
+                                                if (fluidOn) {
+                                                    val rustOn by app.live.fluidRust.collectAsStateWithLifecycle()
+                                                    SwitchRow(
+                                                        title = "流体模式走 Rust 核心",
+                                                        subtitle = "识别、切句、翻译整条在 Rust 核心里跑；关掉就是 App 自己的 Kotlin 流程，用来对比。下一场同传生效",
+                                                        checked = rustOn,
+                                                        onChange = { v -> app.live.fluidRust.value = v },
+                                                    )
+                                                }
                                             }
                                             Spacer(Modifier.height(6.dp))
                                             Row(

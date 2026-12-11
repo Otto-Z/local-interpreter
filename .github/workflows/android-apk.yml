@@ -5,11 +5,19 @@ on:
     branches: [main]
     paths:
       - "android/**"
+      - "core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build_android_core.sh"
       - ".github/workflows/android-apk.yml"
   pull_request:
     branches: [main]
     paths:
       - "android/**"
+      - "core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build_android_core.sh"
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
     inputs:
@@ -93,6 +101,16 @@ jobs:
           "$READELF" -d "$OCL/lib/libOpenCL.so" | grep SONAME
           "$READELF" -d "$OCL/lib/libOpenCL.so" | grep -q 'SONAME.*\[libOpenCL\.so\]'
           echo "OPENCL_SDK_DIR=$OCL" >> "$GITHUB_ENV"
+
+      # The app builds the Rust core (core-ffi + on-device engines) itself; see scripts/build_android_core.sh.
+      - name: Set up Rust with the Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-app-arm64
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

@@ -682,7 +682,13 @@ class LiveController(private val app: App) {
                     }
                     throw kotlinx.coroutines.CancellationException("start cancelled")
                 }
-                app.llm.warmUpTranslator()
+                if (rustFluidPlanned(source)) {
+                    // 仅调试包：这场流体模式走 Rust 核心，翻译模型由 Rust 自己加载。App 这份不预热、已加载的卸掉，
+                    // 免得两份 Hy-MT2 同时占内存（2026-12-10 实测总 PSS 4.5GB）；之后的普通同传用到时会重新加载。
+                    app.llm.unloadTranslator()
+                } else {
+                    app.llm.warmUpTranslator()
+                }
                 sessionJob = scope.launch {
                     try {
                         processAudio(
@@ -3348,6 +3354,10 @@ class LiveController(private val app: App) {
         }
     }
 
+    /** 这一场会不会走 Rust 核心（开关都开着、包里带了 Rust 核心、不是文件转写）。 */
+    private fun rustFluidPlanned(source: LiveSource): Boolean =
+        debugBuild && fluidDebug.value && fluidRust.value && source != LiveSource.FILE && RustFluid.engine != null
+
     /** 开一场走 Rust 核心的流体模式。null = 用不了（界面上提示），本场退回 App 自己的流体模式。 */
     private fun startRustFluid(sessionId: Long, noiseFloor: Float?, timeOffset: () -> Double): RustLive? {
         val engine = rustEngine() ?: run {
@@ -3355,6 +3365,13 @@ class LiveController(private val app: App) {
                 if (it.sessionId == sessionId) it.copy(error = "流体模式（Rust）：包里没带 Rust 核心或模型加载失败，本场按 App 自己的流程") else it
             }
             return null
+        }
+        // App 自己的流式识别模型这场用不上，先释放（约 170MB）；退回 Kotlin 流程或下次关掉开关时会重新加载。
+        synchronized(fluidModelLock) {
+            if (fluid == null) {
+                fluidRecognizer?.release()
+                fluidRecognizer = null
+            }
         }
         val rl = RustLive(sessionId, timeOffset)
         try {

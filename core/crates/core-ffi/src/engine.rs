@@ -132,6 +132,7 @@ pub struct FfiFluidOptions {
     /// `None` guesses per sentence and translates Chinese <-> English.
     pub source_lang: Option<String>,
     pub target_lang: Option<String>,
+    /// The course glossary; each prompt gets the pairs that occur in its text (at most 8).
     pub terms: Vec<FfiTerm>,
     /// Offer earlier translations as guesses (speculative decoding; never changes the text).
     /// Leave off: it was slower on the tablet, in the app and in the core.

@@ -4,10 +4,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// 仅调试包：-PrustCore=<scripts/build_li_bench_android.sh 的输出目录> 把 Rust 核心（liblocal_interpreter_core.so、
-// 它的 UniFFI Kotlin 绑定和 JNA）编进调试包，流体模式可以用 adb --ez li_fluid_rust true 改走 Rust 核心（见 live/RustFluid.kt）。
-// 不给就和以前一样。
-val rustCoreDir: File? = project.findProperty("rustCore")?.toString()?.takeIf { it.isNotBlank() }?.let { file(it) }
+// Rust 核心（core-ffi + 本地引擎：流体模式的整条流程）。每次构建前由 buildRustCore 跑 scripts/build_android_core.sh，
+// 把 liblocal_interpreter_core.so 和它的 UniFFI Kotlin 绑定放进 build/rustCore（cargo 只重编改过的部分）。
+// 需要装好 Rust（rustup，带 aarch64-linux-android）和 CMake（PATH 上没有就用 Android SDK 自带的）。-PrustCore=<目录> 直接用现成的（scripts/build_li_bench_android.sh
+// 的输出：里面有 liblocal_interpreter_core.so 和 kotlin/），不跑 cargo。
+val prebuiltRustCore: File? = project.findProperty("rustCore")?.toString()?.takeIf { it.isNotBlank() }?.let { file(it) }
+val rustCoreOut: File = layout.buildDirectory.dir("rustCore").get().asFile
 
 android {
     namespace = "com.localinterpreter.tablet"
@@ -18,8 +20,8 @@ android {
         applicationId = "com.localinterpreter.tablet"
         minSdk = 29
         targetSdk = 34
-        versionCode = 24
-        versionName = "2.5.5"
+        versionCode = 25
+        versionName = "2.5.6"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -79,21 +81,11 @@ android {
         }
     }
 
-    if (rustCoreDir != null) {
-        val so = File(rustCoreDir, "liblocal_interpreter_core.so")
-        val bindings = File(rustCoreDir, "kotlin")
-        if (!so.isFile || !bindings.isDirectory) {
-            throw GradleException("-PrustCore=$rustCoreDir 里要有 liblocal_interpreter_core.so 和 kotlin/（build_li_bench_android.sh 的输出）")
-        }
-        // 只放 Rust 核心自己：libllama/libggml*/sherpa/libc++_shared/libomp App 已经带了（同一份源码编的），重复打包会冲突。
-        val jniRoot = layout.buildDirectory.dir("rustCoreJni").get().asFile
-        File(jniRoot, "arm64-v8a").mkdirs()
-        so.copyTo(File(jniRoot, "arm64-v8a/${so.name}"), overwrite = true)
-        sourceSets.getByName("debug") {
-            java.srcDir(bindings)
-            java.srcDir("src/rustcore/java")
-            jniLibs.srcDir(jniRoot)
-        }
+    sourceSets.getByName("main") {
+        java.srcDir(File(rustCoreOut, "kotlin"))
+        // 只有 Rust 核心自己：llama.cpp、sherpa-onnx、libc++_shared App 本来就带（同一份 llama.cpp 源码编的），
+        // Rust 核心运行时用的就是这几份。
+        jniLibs.srcDir(File(rustCoreOut, "jniLibs"))
     }
 
     compileOptions {
@@ -145,7 +137,39 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
-    // UniFFI 的 Kotlin 绑定靠 JNA 调 Rust 核心（只在 -PrustCore 时需要）。
-    if (rustCoreDir != null) debugImplementation("net.java.dev.jna:jna:5.14.0@aar")
+    // UniFFI 的 Kotlin 绑定靠 JNA 调 Rust 核心。
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
     testImplementation("junit:junit:4.13.2")
 }
+
+val buildRustCore = if (prebuiltRustCore != null) {
+    tasks.register<Copy>("buildRustCore") {
+        description = "Stages a prebuilt Rust core (-PrustCore) for the app."
+        val so = File(prebuiltRustCore, "liblocal_interpreter_core.so")
+        val bindings = File(prebuiltRustCore, "kotlin")
+        doFirst {
+            if (!so.isFile || !bindings.isDirectory) {
+                throw GradleException("-PrustCore=$prebuiltRustCore 里要有 liblocal_interpreter_core.so 和 kotlin/（build_li_bench_android.sh 的输出）")
+            }
+        }
+        from(so) { into("jniLibs/arm64-v8a") }
+        from(bindings) { into("kotlin") }
+        into(rustCoreOut)
+    }
+} else {
+    tasks.register<Exec>("buildRustCore") {
+        description = "Builds the Rust core for arm64-v8a with scripts/build_android_core.sh."
+        val repoRoot = rootProject.projectDir.parentFile
+        workingDir = repoRoot
+        commandLine("bash", File(repoRoot, "scripts/build_android_core.sh").path, rustCoreOut.path)
+        doFirst {
+            environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+            // 脚本在 PATH 上找不到 cmake 时，用这里的 cmake/<版本>/bin（AGP 编 App 自己的 C++ 用的就是它）。
+            environment("ANDROID_HOME", android.sdkDirectory.absolutePath)
+        }
+        outputs.dir(rustCoreOut)
+        // cargo 自己判断要不要重编；交给 Gradle 判断就得把整个 core/ 和 vendored llama.cpp 都当输入。
+        outputs.upToDateWhen { false }
+    }
+}
+tasks.named("preBuild") { dependsOn(buildRustCore) }

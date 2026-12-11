@@ -12,8 +12,7 @@ import uniffi.local_interpreter_core.FluidSessionHandle
 import uniffi.local_interpreter_core.LocalEngine
 
 /**
- * [RustFluidEngine] 的实现：只在带 Rust 核心的调试包里编进来（见 [RustFluid]）。LiveController 用反射创建。
- * 模型跨场次复用；同一时间只跑一场。
+ * [RustFluidEngine] 的实现（见 [RustFluid]）。模型跨场次复用；同一时间只跑一场。
  */
 class RustFluidImpl : RustFluidEngine {
     private var engine: LocalEngine? = null

@@ -284,10 +284,11 @@ class LiveController(private val app: App) {
      */
     val fluidContext = MutableStateFlow(false)
     /**
-     * 仅调试包：流体模式整条流程改走 Rust 核心（--ez li_fluid_rust true，见 [RustFluid]），用来和上面这套 Kotlin 流程对比。
-     * 包里要带 Rust 核心（编调试包时给 -PrustCore）；不保存，下一场同传生效。打开时就在后台加载 Rust 那边的模型。
+     * 仅调试包：流体模式整条流程走 Rust 核心（见 [RustFluid]）。默认开、记住上次的选择；关掉就是 App 自己的 Kotlin
+     * 流程，用来对比（--ez li_fluid_rust false 或设置页开关）。下一场同传生效；打开时就在后台加载 Rust 那边的模型。
+     * 2026-12-10 平板实测两边速度一样（sim_norm.wav 48 句，说出→译文中位 1012 对 1029ms）。
      */
-    val fluidRust = MutableStateFlow(false)
+    val fluidRust = MutableStateFlow(true)
     private val rustLoadLock = Any()
     /** 本场流体模式的流式识别；null = 没开。 */
     @Volatile private var fluid: FluidSession? = null
@@ -313,13 +314,20 @@ class LiveController(private val app: App) {
     init {
         if (debugBuild) {
             fluidDebug.value = debugPrefs.getBoolean(PREF_FLUID, true)
+            fluidRust.value = debugPrefs.getBoolean(PREF_FLUID_RUST, true)
             scope.launch(Dispatchers.IO) {
-                fluidRust.collect { on -> if (on) rustEngine() }
+                fluidRust.collect { on ->
+                    debugPrefs.edit().putBoolean(PREF_FLUID_RUST, on).apply()
+                    if (on && fluidDebug.value) rustEngine()
+                }
             }
             scope.launch(Dispatchers.IO) {
                 fluidDebug.collect { on ->
                     debugPrefs.edit().putBoolean(PREF_FLUID, on).apply()
-                    if (on) {
+                    // 走 Rust 核心时 App 自己的流式识别模型用不上，开场时也会被释放，这里就不预加载了。
+                    if (on && fluidRust.value && RustFluid.engine != null) {
+                        rustEngine()
+                    } else if (on) {
                         fluidModel()
                     } else synchronized(fluidModelLock) {
                         if (fluid == null) {
@@ -3322,7 +3330,7 @@ class LiveController(private val app: App) {
     /** 加载（或沿用）Rust 核心的模型。null = 包里没带 Rust 核心或加载失败（原因写进日志）。 */
     private fun rustEngine(): RustFluidEngine? = synchronized(rustLoadLock) {
         val engine = RustFluid.engine ?: run {
-            AppLog.e("RustFluid", "这个包没带 Rust 核心（编调试包时加 -PrustCore=<li-bench-android 目录>）")
+            AppLog.e("RustFluid", "Rust 核心不可用（liblocal_interpreter_core.so 或 JNA 没打进包里）")
             return null
         }
         val s = app.settings.value
@@ -3362,7 +3370,7 @@ class LiveController(private val app: App) {
     private fun startRustFluid(sessionId: Long, noiseFloor: Float?, timeOffset: () -> Double): RustLive? {
         val engine = rustEngine() ?: run {
             _state.update {
-                if (it.sessionId == sessionId) it.copy(error = "流体模式（Rust）：包里没带 Rust 核心或模型加载失败，本场按 App 自己的流程") else it
+                if (it.sessionId == sessionId) it.copy(error = "流体模式（Rust）：Rust 核心不可用或模型加载失败，本场按 App 自己的流程") else it
             }
             return null
         }
@@ -3965,6 +3973,7 @@ class LiveController(private val app: App) {
         private const val FLUID_MAX_TOKENS = 96
         private const val FLUID_ASR_THREADS = 1
         private const val PREF_FLUID = "fluid"
+        private const val PREF_FLUID_RUST = "fluid_rust"
         /** 句子不到 5 秒时，电平连续低这么多个窗口（160ms）就算停顿正在形成，先不发新的增量翻译。 */
         private const val FLUID_HOLD_QUIET_WINDOWS = 5
         /** 等切句最多等这么久，没切就照常翻。 */

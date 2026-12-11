@@ -5,11 +5,19 @@ on:
     branches: [main]
     paths:
       - "android/**"
+      - "core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build_android_core.sh"
       - ".github/workflows/android-apk.yml"
   pull_request:
     branches: [main]
     paths:
       - "android/**"
+      - "core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build_android_core.sh"
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
     inputs:
@@ -94,6 +102,16 @@ jobs:
           "$READELF" -d "$OCL/lib/libOpenCL.so" | grep -q 'SONAME.*\[libOpenCL\.so\]'
           echo "OPENCL_SDK_DIR=$OCL" >> "$GITHUB_ENV"
 
+      # The app builds the Rust core (core-ffi + on-device engines) itself; see scripts/build_android_core.sh.
+      - name: Set up Rust with the Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-app-arm64
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -156,10 +174,11 @@ jobs:
           - 使用项目统一签名密钥，支持直接覆盖升级旧版本，历史课次、模型与设置自动保留。
 
           ### 版本亮点
-          - **官方三元量化 QAT 轻量翻译模型（1.25bit · 440MB）**：将原 2bit（600MB）替换为腾讯混元官方开源的 **Hy-MT2-1.8B-1.25Bit（AngelSlim 三元稀疏量化 + QAT，STQ1_0）**，并在内置 `llama.cpp` 中合入原生 **ARM64 NEON / dotprod 向量点积核（PR #22836）**，体积缩小 27%、推理更轻快。
-          - **全新平板浮字幕 UI**：支持「左右双栏对照（左原文 / 右译文，每句独立一行、左右等高条条对应）」与「上下逐条卡片」一键切换；支持拖动中间分隔手柄调节双栏宽度比例、拖拽左下/右下边角与底边自由调节宽高并自动记忆位置与尺寸（双击恢复自动高度）。
-          - **Google Cloud 跨端同步**：支持与 macOS 客户端和 iPhone 知识点 PWA 双向同步课程、双语字幕、知识点、术语表与重点收藏（增量水位线 + 并发锁 + 远端保护）。
-          - **底层推理与管线优化**：修复采样顺序、KV 缓存回滚与释放竞态，统一抗混叠音频重采样，优化中英混杂语种识别与推理稳定性。
+          - **实时字幕不再越拖越落后**：长句在停顿最安静处切开、切口带 0.6 秒上文重新识别并去重；翻译排队封顶，落后时先暂停预览译文，空闲时自动补译，课后还能在课次详情里手动「补译」漏掉的句子。
+          - **翻译提速**：改用 Hy-MT2 官方提示词、去掉前文参考，默认 Q4_K_M 翻译模型（1.1GB）和 4 个计算线程，翻译线程每次推理都绑到性能核，降频时也更稳；1.25bit 三元模型仍可在设置里切换。
+          - **实验性 GPU 翻译**：「设置 → 翻译与助教」可试用 llama.cpp OpenCL（Adreno）加速翻译。
+          - **内置 Rust 核心**：App 自带本地引擎的 Rust 核心，为后续的「流体翻译」（边说边出原文和译文）做准备；正式版里流体模式暂未开放。
+          - 浮字幕双栏 / 卡片布局、Google Cloud 跨端同步等功能照旧。
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

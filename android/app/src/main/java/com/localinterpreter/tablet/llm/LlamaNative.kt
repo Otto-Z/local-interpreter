@@ -27,6 +27,9 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         user: String,
         maxTokens: Int,
         temperature: Float,
+        assistantPrefix: String? = null,
+        /** 投机解码的猜测（例如同一句上一版译文）；只在贪心解码时用，结果与不给猜测一样。 */
+        draft: String? = null,
         callback: TokenCallback?,
     ): String = rwLock.read {
         val h = handle
@@ -35,7 +38,7 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
         val tid = android.os.Process.myTid()
         activeTid = tid
         try {
-            return generate(h, system, user, maxTokens, temperature, callback)
+            return generate(h, system, user, maxTokens, temperature, callback, assistantPrefix, draft)
         } finally {
             if (activeTid == tid) activeTid = 0
         }
@@ -60,7 +63,8 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
 
     /**
      * 上一次 [generate] 的耗时统计：[0] prompt token 数、[1] 其中命中 KV 前缀缓存的数量、[2] prefill 微秒、
-     * [3] 生成 token 数、[4] 解码微秒、[5] 从调用到吐出第一个字的微秒。句柄已关闭时返回 null。
+     * [3] 生成 token 数、[4] 解码微秒、[5] 从调用到吐出第一个字的微秒、[6] 投机解码核对的猜测 token 数、
+     * [7] 其中猜中的数量。句柄已关闭时返回 null。
      */
     fun lastStats(): LongArray? = rwLock.read {
         val h = handle
@@ -197,6 +201,8 @@ class LlamaNative private constructor(@Volatile private var handle: Long) {
             maxTokens: Int,
             temperature: Float,
             callback: TokenCallback?,
+            assistantPrefix: String?,
+            draft: String?,
         ): String
 
         @JvmStatic

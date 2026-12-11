@@ -87,6 +87,10 @@ data class LiveState(
     val partialSrc: String = "",
     val partialTgt: String = "",
     val partialDraft: Boolean = false,
+    /** 流体模式（仅调试包）：[partialTgt] 开头这么多字已经锁定不会再变，后面的尾巴可能还会改（界面显示成浅色）。 */
+    val partialStable: Int = 0,
+    /** 本场开着流体模式（仅调试包）。 */
+    val fluid: Boolean = false,
     val summary: String = "",
     val questions: List<LiveQuestion> = emptyList(),
     val status: String = "",
@@ -261,6 +265,103 @@ class LiveController(private val app: App) {
     private val debugBuild: Boolean by lazy {
         app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
     }
+    /**
+     * 仅调试包：流体模式原型开关（x-asr 流式原文 + Hy-MT2 增量译文，句末仍用 SenseVoice + 整句重译替换）。
+     * 调试包默认打开并记住上次的选择（存在 debug 偏好里，App 重启后不变）；正式包里永远不生效。下一场同传开始时读取。
+     */
+    val fluidDebug = MutableStateFlow(false)
+    private val debugPrefs by lazy { app.getSharedPreferences("debug", android.content.Context.MODE_PRIVATE) }
+    /** 仅调试包：流式识别（x-asr）用几个线程，默认 [FLUID_ASR_THREADS]。不保存；换了之后下一场同传开始时重新加载模型。 */
+    val fluidAsrThreads = MutableStateFlow(FLUID_ASR_THREADS)
+    /**
+     * 仅调试包：流体模式第二版的改进（快切句时不发新的增量翻译、翻译变慢时放慢步长）。
+     * 关掉就是第一版的行为，用来对比；默认开。「带前文」另有开关 [fluidContext]。
+     */
+    val fluidTune = MutableStateFlow(true)
+    /**
+     * 仅调试包：强切/长句切分后的下一段带上一段半句原文当背景信息。实测（2026-12-10）弊大于利，默认关：
+     * 背景让整句重译用不上模型缓存（预填多 0.6 秒），草稿和整句译文差得更多，1.8B 模型还会把背景也翻出来。
+     */
+    val fluidContext = MutableStateFlow(false)
+    /**
+     * 仅调试包：流体模式整条流程改走 Rust 核心（--ez li_fluid_rust true，见 [RustFluid]），用来和上面这套 Kotlin 流程对比。
+     * 包里要带 Rust 核心（编调试包时给 -PrustCore）；不保存，下一场同传生效。打开时就在后台加载 Rust 那边的模型。
+     */
+    val fluidRust = MutableStateFlow(false)
+    private val rustLoadLock = Any()
+    /** 本场流体模式的流式识别；null = 没开。 */
+    @Volatile private var fluid: FluidSession? = null
+    /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
+    private var fluidRecognizer: com.k2fsa.sherpa.onnx.OnlineRecognizer? = null
+    private var fluidRecognizerThreads = 0
+    private val fluidModelLock = Any()
+
+    private fun fluidModel(): com.k2fsa.sherpa.onnx.OnlineRecognizer? = synchronized(fluidModelLock) {
+        val threads = fluidAsrThreads.value
+        // 线程数换了就重新加载（只在开场时调用，这时没有流式识别在用旧模型）。
+        if (fluidRecognizer != null && fluidRecognizerThreads != threads && fluid == null) {
+            fluidRecognizer?.release()
+            fluidRecognizer = null
+        }
+        fluidRecognizer ?: FluidAsr.loadRecognizer(FluidAsr.modelDir(app.getExternalFilesDir(null)), threads)
+            .also {
+                fluidRecognizer = it
+                fluidRecognizerThreads = threads
+            }
+    }
+
+    init {
+        if (debugBuild) {
+            fluidDebug.value = debugPrefs.getBoolean(PREF_FLUID, true)
+            scope.launch(Dispatchers.IO) {
+                fluidRust.collect { on -> if (on) rustEngine() }
+            }
+            scope.launch(Dispatchers.IO) {
+                fluidDebug.collect { on ->
+                    debugPrefs.edit().putBoolean(PREF_FLUID, on).apply()
+                    if (on) {
+                        fluidModel()
+                    } else synchronized(fluidModelLock) {
+                        if (fluid == null) {
+                            fluidRecognizer?.release()
+                            fluidRecognizer = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 一场同传里流体模式的状态。[latest]/[signal] 跨线程，其余只在流式识别线程里读写。 */
+    private inner class FluidSession(val sessionId: Long, val tune: Boolean, val useContext: Boolean) {
+        lateinit var asr: FluidAsr
+        /** 强切/长句切分后的下一段要带的上一段原文（先用流式原文，最终识别出来后换成 SenseVoice 的结果）。 */
+        @Volatile var context: FluidContext? = null
+        /** 马上要切句（停顿正在形成、快到 8 秒强切）：先不发新的增量翻译。null = 不会马上切。 */
+        @Volatile var cutSoon: String? = null
+        val pacer = FluidPacer(base = FLUID_STEP_WORDS)
+        /** 现在每多出几个词交一次增量翻译。 */
+        fun step(): Int = if (tune) pacer.step else FLUID_STEP_WORDS
+        val signal = Channel<Unit>(Channel.CONFLATED)
+        @Volatile var latest: FluidJob? = null
+        var loop: kotlinx.coroutines.Job? = null
+        var shownEpoch = -1
+        var triggeredWords = 0
+        var loggedWords = 0
+        var seq = 0
+        /** 最近一次切句的位置（绝对样本号）：切点只往后挪。 */
+        var rebasedAt = 0L
+    }
+    private data class FluidContext(val epoch: Int, val provisionalId: Long?, val text: String)
+    private class FluidJob(
+        val epoch: Int,
+        val seq: Int,
+        val text: String,
+        val words: Int,
+        /** 这段原文里最后一个词在音频里的位置（绝对样本号），用来算「说出→译文上屏」。 */
+        val lastWordAt: Long,
+        val createdAt: Long,
+    )
     /** 预览识别的成功/跳过次数（每 10 秒状态行打印后清零）和各原因上次计数/写日志的时刻。 */
     private val previewStats = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val previewSkipLoggedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -359,7 +460,7 @@ class LiveController(private val app: App) {
         AppLog.d(
             "Live",
             "开始同传 source=$source course=${courseId ?: "-"} src=${settings.sourceLang} tgt=${settings.targetLang} " +
-                "mode=${settings.llmMode}/${settings.modelVariant} asrThreads=${settings.asrThreads} llmThreads=${settings.llmThreads} " +
+                "mode=${settings.llmMode}/${settings.modelVariant}${app.llm.debugVariant?.let { "→调试临时用$it" } ?: ""} asrThreads=${settings.asrThreads} llmThreads=${settings.llmThreads} " +
                 "pause=${settings.pauseMs} noise=${settings.noiseSuppression} ctx=${settings.translationContext} " +
                 "draft=${settings.draftTranslate} diar=${settings.diarization} " +
                 "correct=${settings.autoCorrect} assistant=${settings.assistantEnabled}/${settings.analysisMode} " +
@@ -581,7 +682,13 @@ class LiveController(private val app: App) {
                     }
                     throw kotlinx.coroutines.CancellationException("start cancelled")
                 }
-                app.llm.warmUpTranslator()
+                if (rustFluidPlanned(source)) {
+                    // 仅调试包：这场流体模式走 Rust 核心，翻译模型由 Rust 自己加载。App 这份不预热、已加载的卸掉，
+                    // 免得两份 Hy-MT2 同时占内存（2026-12-10 实测总 PSS 4.5GB）；之后的普通同传用到时会重新加载。
+                    app.llm.unloadTranslator()
+                } else {
+                    app.llm.warmUpTranslator()
+                }
                 sessionJob = scope.launch {
                     try {
                         processAudio(
@@ -758,6 +865,12 @@ class LiveController(private val app: App) {
         // 上一次长句切分的切点：紧接着它的下一段送识别时，前面带上 0.6 秒上文，切口处的词才认得出来。
         var splitCutAt = -1L
         bufferEpoch++
+        // 仅调试包：流体模式。流式识别和增量翻译都挂在这场上，场次结束时在 finally 里释放。
+        // 仅调试包：流体模式整条走 Rust 核心（--ez li_fluid_rust true）；包里没带 Rust 核心或加载失败就退回上面这套。
+        val rustLive = if (debugBuild && fluidDebug.value && fluidRust.value && !fileMode) {
+            startRustFluid(sessionId, calibrated.takeIf { it in 0.0005f..0.03f }) { pausedTotalMs / 1000.0 }
+        } else null
+        val fluidSession = if (rustLive == null && debugBuild && fluidDebug.value && !fileMode) startFluid(sessionId) else null
 
         fun fed(): Long = windowCount * window
 
@@ -775,6 +888,33 @@ class LiveController(private val app: App) {
 
         fun levelAt(windowIndex: Long): Float =
             if (windowIndex < 0) 0f else levels[(windowIndex % LEVEL_HISTORY).toInt()]
+
+        /**
+         * 流体模式：是不是马上要切句了（切了以后正在算的增量翻译要作废）？返回原因，不会马上切返回 null。
+         * - 本句长度加上一次增量翻译的时间会过 8 秒强切线；
+         * - 电平已经连续低了几个窗口：VAD 400ms 停顿切句、长句切分 128~192ms 停顿切都快到了
+         *   （VAD 的「在说话」要等停顿够长、这句切出来才变 false，不能拿它判断）。
+         * 「安静」的算法和长句切分一样：低于最近 2 秒说话音量中位数的 35%，或接近底噪。
+         */
+        fun fluidCutSoon(fs: FluidSession): String? {
+            if (uttStart < 0) return null
+            val pieceStart = max(uttStart, committedUpTo)
+            val len = fed() - pieceStart
+            if (len + fs.pacer.expectedMs * 16 >= SPLIT_HARD_SAMPLES) return "快到强切"
+            val last = windowCount - 1
+            val firstWindow = pieceStart / window + 1
+            if (last - firstWindow < 15) return null
+            val recent = (max(last - 62, firstWindow)..last).map { levelAt(it) }.sorted()
+            val quiet = max(recent[recent.size / 2] * 0.35f, noiseFloor * 1.3f)
+            var run = 0
+            while (run < 20 && last - run >= firstWindow && levelAt(last - run) < quiet) run++
+            val need = when {
+                len >= SPLIT_RELAX_SAMPLES -> PAUSE_RELAXED_WINDOWS - 1
+                len >= SPLIT_SOFT_SAMPLES -> PAUSE_MIN_WINDOWS - 2
+                else -> FLUID_HOLD_QUIET_WINDOWS
+            }
+            return if (run >= max(2, need)) "停顿" else null
+        }
 
         fun clearCurrent() {
             current.clear()
@@ -824,11 +964,23 @@ class LiveController(private val app: App) {
                             partialSrc = if (samePartial) "" else st.partialSrc,
                             partialTgt = if (samePartial) "" else st.partialTgt,
                             partialDraft = if (samePartial) false else st.partialDraft,
+                            partialStable = if (samePartial) 0 else st.partialStable,
                         )
                     }
                 }
                 pid
             } else null
+            // 流体模式：切走的这段之后重新开始流式识别，屏幕上的流式原文只剩还没切走的话。放在上面把流式
+            // 原文/译文挪进临时行之后，免得流式线程先把它们清掉。
+            if (fluidSession != null && endSample > fluidSession.rebasedAt) {
+                fluidSession.rebasedAt = endSample
+                val epoch = fluidSession.asr.rebase(endSample, ring.copy(endSample, fed()))
+                // 话还没说完就切（长句切分/强制切分）：下一段从半句开始，增量翻译带上这一段原文当背景。
+                val split = reason == "长句切分" || reason == "强制切分"
+                fluidSession.context = if (fluidSession.useContext && split && fallback.isNotBlank()) {
+                    FluidContext(epoch, provisionalId, fluidContextText(fallback))
+                } else null
+            }
             finalPending.incrementAndGet()
             refreshPendingQueue()
             AppLog.d(
@@ -1115,6 +1267,7 @@ class LiveController(private val app: App) {
                 if (_state.value.paused) {
                     if (!wasPaused) {
                         wasPaused = true
+                        rustLive?.pause()
                         // 不要在会话中途 flush VAD：部分 sherpa 版本 flush 后不再分句。
                         val emitted = drainSegments(flushCarry = true)
                         if (emitted == 0) commitCurrent("暂停兜底")
@@ -1134,6 +1287,12 @@ class LiveController(private val app: App) {
                     pausedAtWall = 0
                 }
                 wasPaused = false
+                if (rustLive != null) {
+                    // 整条流程在 Rust 里：这里只把音频交过去，App 自己的 VAD、预览、识别和翻译都不跑。
+                    rustLive.push(frames)
+                    fedSamples += frames.size
+                    continue
+                }
                 var offset = 0
                 while (offset < frames.size) {
                     val n = minOf(window - filled, frames.size - offset)
@@ -1146,6 +1305,7 @@ class LiveController(private val app: App) {
                         filled = 0
                         windowCount++
                         fedSamples = windowCount * window
+                        fluidSession?.asr?.accept(chunk.copyOf(), fed())
                         val level = rms(chunk)
                         levels[((windowCount - 1) % LEVEL_HISTORY).toInt()] = level
                         val isSpeechNow = segmenter.isSpeech()
@@ -1190,9 +1350,14 @@ class LiveController(private val app: App) {
                             if (nonSpeechRun >= 65 && (speechWindowsInBuf < MIN_SPEECH_WINDOWS || lastPartialText.isBlank())) {
                                 clearCurrent()
                                 lastPartialText = ""
+                                // 流体模式：杂音丢掉了，流式识别也从这里重新开始，不然它认出的杂音字还会再冒出来。
+                                if (fluidSession != null && fed() > fluidSession.rebasedAt) {
+                                    fluidSession.rebasedAt = fed()
+                                    fluidSession.asr.rebase(fed(), FloatArray(0))
+                                }
                                 _state.update {
                                     if (it.sessionId == sessionId && it.partialSrc.isNotBlank()) {
-                                        it.copy(partialSrc = "", partialTgt = "", partialDraft = false)
+                                        it.copy(partialSrc = "", partialTgt = "", partialDraft = false, partialStable = 0)
                                     } else it
                                 }
                             }
@@ -1200,8 +1365,14 @@ class LiveController(private val app: App) {
                             // 无人说话：只保留 0.5 秒滚动前导缓冲，不积累长段环境杂音。
                             current.append(chunk, window)
                             current.trimToTail(preRollSamples)
+                            // 流体模式：长时间没人说话时把流式识别清空重来，流别无限变长。
+                            if (fluidSession != null && lastPartialText.isBlank() && fed() - fluidSession.rebasedAt > 16000L * 30) {
+                                fluidSession.rebasedAt = fed()
+                                fluidSession.asr.rebase(fed(), FloatArray(0))
+                            }
                         }
 
+                        if (fluidSession != null && fluidSession.tune) fluidSession.cutSoon = fluidCutSoon(fluidSession)
                         val emitted = drainSegments()
                         if (emitted > 0) {
                             clearCurrent()
@@ -1307,7 +1478,14 @@ class LiveController(private val app: App) {
             val emitted = drainSegments(flushCarry = true)
             if (emitted == 0) commitCurrent("结束兜底")
         } finally {
+            rustLive?.let { rl -> withContext(NonCancellable) { rl.finish() } }
             runCatching { segmenter.release() }
+            fluidSession?.let { fs ->
+                fs.loop?.cancel()
+                fs.signal.close()
+                runCatching { fs.asr.release() }
+                if (fluid === fs) fluid = null
+            }
         }
     }
 
@@ -1353,6 +1531,8 @@ class LiveController(private val app: App) {
      * [samplesFor] 按最大样本数取音频，[utteranceSamples] 是本句到现在的长度。
      */
     private fun maybePartial(samplesFor: (Int) -> FloatArray, utteranceSamples: Int, noiseFloor: Float): Boolean {
+        // 流体模式下边听边出的原文由流式识别给，不再跑 SenseVoice 整句预览。
+        if (fluid != null) return false
         val settings = app.settings.value
         val now = SystemClock.elapsedRealtime()
         if (utteranceSamples < 16000 * 0.65) return false
@@ -1733,6 +1913,13 @@ class LiveController(private val app: App) {
             lowConfidence = low, audioPath = null,
         )
         AppLog.d("Live", if (saved) "字幕入库 id=$id t0=${"%.2f".format(job.t0)}" else "字幕仅显示未入库 id=$id")
+        // 流体模式：下一段的背景信息换成这一段的最终原文（比切句那一刻的流式原文准，也不含切点之后的词）。
+        fluid?.let { fs ->
+            val c = fs.context
+            if (c != null && c.provisionalId != null && c.provisionalId == job.provisionalId && text.isNotBlank()) {
+                fs.context = c.copy(text = fluidContextText(text))
+            }
+        }
         _state.update {
             if (it.sessionId != job.sessionId) it
             else {
@@ -1827,6 +2014,13 @@ class LiveController(private val app: App) {
         val sb = StringBuilder()
         var firstAt = 0L
         var lastUiPushAt = 0L
+        // 流体模式：记下这一行原来的草稿译文（增量翻译的结果），整句译文出来后和它对照，统计「怪草稿」。
+        // 这一行已有的草稿译文（流体模式的增量译文，或普通模式的预览译文）：整句重译时当投机解码的猜测。
+        val rowDraft = if (!backfill && job.mergedIds.isEmpty()) {
+            _state.value.segments.firstOrNull { it.id == job.segmentId }?.takeIf { it.draftTgt }?.tgt
+                ?.takeIf { it.isNotBlank() && it != TGT_MERGED && it != TGT_BACKFILL }
+        } else null
+        val fluidDraft = if (fluid != null) rowDraft else null
         finalTranslating = true
         val translationStartedAt = SystemClock.elapsedRealtime()
         val queuedMs = translationStartedAt - job.finalizedAt
@@ -1859,6 +2053,7 @@ class LiveController(private val app: App) {
                 temperature = if (cfg.llmMode == SettingsData.MODE_API) 0.1f else 0.0f,
                 config = cfg,
                 context = prevContext,
+                draft = rowDraft,
             ) { piece ->
                 val now = SystemClock.elapsedRealtime()
                 val isFirst = sb.isEmpty() && firstAt == 0L
@@ -1905,8 +2100,12 @@ class LiveController(private val app: App) {
                 AppLog.d(
                     "Live",
                     "译文完成$tag seg=${job.segmentId} 说完→完成=${if (job.audioEndAt > 0L) now - job.audioEndAt else -1}ms " +
-                        "翻译用时=${now - translationStartedAt}ms 原文${job.text.length}字 译文${finalText.length}字",
+                        "翻译用时=${now - translationStartedAt}ms 原文${job.text.length}字 译文${finalText.length}字 " +
+                        "猜测=${rowDraft?.length ?: 0}字",
                 )
+            }
+            if (fluidDraft != null) {
+                AppLog.d("Fluid", "草稿对照 seg=${job.segmentId} 草稿=${fluidDraft.replace('\n', ' ')} ‖ 终稿=${finalText.replace('\n', ' ')}")
             }
             if (job.vadEndWallMs > 0L) {
                 AppLog.d(
@@ -2117,6 +2316,8 @@ class LiveController(private val app: App) {
                 maxTokens = DRAFT_MAX_TOKENS,
                 temperature = 0.0f,
                 allowEmpty = true,
+                // 同一句上一版预览译文当投机解码的猜测（预览原文是越说越长的同一句）。
+                draft = _state.value.let { st -> st.partialTgt.takeIf { st.partialDraft && it.isNotBlank() } },
             ) { piece ->
                 if (job.generation != draftGeneration || job.text != lastPartialText ||
                     translateQueue.pending() > 0 || finalPending.get() > 0
@@ -3116,6 +3317,519 @@ class LiveController(private val app: App) {
     private fun guessLanguage(text: String): String =
         com.localinterpreter.tablet.llm.Langs.guessLanguage(text)
 
+    // ───────────────────────── 流体模式走 Rust 核心（仅调试包） ─────────────────────────
+
+    /** 加载（或沿用）Rust 核心的模型。null = 包里没带 Rust 核心或加载失败（原因写进日志）。 */
+    private fun rustEngine(): RustFluidEngine? = synchronized(rustLoadLock) {
+        val engine = RustFluid.engine ?: run {
+            AppLog.e("RustFluid", "这个包没带 Rust 核心（编调试包时加 -PrustCore=<li-bench-android 目录>）")
+            return null
+        }
+        val s = app.settings.value
+        val variant = app.llm.debugVariant ?: s.modelVariant
+        val config = RustFluidConfig(
+            libDir = app.applicationInfo.nativeLibraryDir,
+            streamingAsrDir = FluidAsr.modelDir(app.getExternalFilesDir(null)).absolutePath,
+            streamingAsrThreads = fluidAsrThreads.value,
+            vadModel = app.models.sileroVad.absolutePath,
+            pauseMs = s.pauseMs,
+            senseVoiceModel = app.models.senseVoiceModel().absolutePath,
+            senseVoiceTokens = app.models.senseVoiceTokens().absolutePath,
+            senseVoiceThreads = s.asrThreads,
+            translatorModel = app.models.translatorModel(variant).absolutePath,
+            translatorThreads = s.llmThreads,
+        )
+        val started = SystemClock.elapsedRealtime()
+        try {
+            val backend = engine.load(config)
+            AppLog.d(
+                "RustFluid",
+                "Rust 核心模型就绪 用时=${SystemClock.elapsedRealtime() - started}ms 翻译模型=$variant " +
+                    "翻译线程=${s.llmThreads} 识别线程=${s.asrThreads} 流式识别线程=${fluidAsrThreads.value} 计算设备=$backend",
+            )
+            engine
+        } catch (t: Throwable) {
+            AppLog.e("RustFluid", "Rust 核心加载失败", t)
+            null
+        }
+    }
+
+    /** 这一场会不会走 Rust 核心（开关都开着、包里带了 Rust 核心、不是文件转写）。 */
+    private fun rustFluidPlanned(source: LiveSource): Boolean =
+        debugBuild && fluidDebug.value && fluidRust.value && source != LiveSource.FILE && RustFluid.engine != null
+
+    /** 开一场走 Rust 核心的流体模式。null = 用不了（界面上提示），本场退回 App 自己的流体模式。 */
+    private fun startRustFluid(sessionId: Long, noiseFloor: Float?, timeOffset: () -> Double): RustLive? {
+        val engine = rustEngine() ?: run {
+            _state.update {
+                if (it.sessionId == sessionId) it.copy(error = "流体模式（Rust）：包里没带 Rust 核心或模型加载失败，本场按 App 自己的流程") else it
+            }
+            return null
+        }
+        // App 自己的流式识别模型这场用不上，先释放（约 170MB）；退回 Kotlin 流程或下次关掉开关时会重新加载。
+        synchronized(fluidModelLock) {
+            if (fluid == null) {
+                fluidRecognizer?.release()
+                fluidRecognizer = null
+            }
+        }
+        val rl = RustLive(sessionId, timeOffset)
+        try {
+            rl.session = engine.start(
+                RustFluidOptions(
+                    sourceLang = sourceLangPref.takeIf { it != "auto" },
+                    targetLang = targetLangPref.takeIf { it != "auto" },
+                    terms = RustFluid.parseGlossary(glossaryText),
+                    noiseFloor = noiseFloor,
+                    tune = fluidTune.value,
+                    guess = app.llm.speculative,
+                ),
+                rl,
+            )
+        } catch (t: Throwable) {
+            AppLog.e("RustFluid", "Rust 流体会话启动失败", t)
+            rl.cancel()
+            return null
+        }
+        _state.update { if (it.sessionId == sessionId) it.copy(fluid = true) else it }
+        AppLog.d(
+            "RustFluid",
+            "流体模式走 Rust 核心 session=$sessionId 第二版改进=${fluidTune.value} 投机解码=${app.llm.speculative} " +
+                "术语=${RustFluid.parseGlossary(glossaryText).size}条 底噪=${noiseFloor ?: "未校准"}",
+        )
+        return rl
+    }
+
+    /**
+     * 一场走 Rust 核心的流体模式。Rust 的线程把事件交进 [events]，一个协程按顺序处理（更新界面、写库），
+     * 所以每句「临时行 → 入库 → 整句译文」不会乱序。日志的写法和 App 自己的流体模式一样，方便对比：
+     * 「说出→原文/译文上屏」「说完→上屏/完成」都按采集到的最新样本算（含没处理的积压）。
+     */
+    private inner class RustLive(val sessionId: Long, private val timeOffset: () -> Double) : RustFluidEvents {
+        lateinit var session: RustFluidSession
+        private val events = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+        private val consumer = scope.launch(Dispatchers.Default) {
+            for (e in events) {
+                try {
+                    e()
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    AppLog.e("RustFluid", "处理事件失败", t)
+                }
+            }
+        }
+        /** 推进 Rust 的样本里不是采集来的那部分（暂停时补的静音）。 */
+        private val injected = java.util.concurrent.atomic.AtomicLong(0)
+        /** 音频协程里用：上次更新电平的时刻。 */
+        private var levelAt = 0L
+
+        // 以下只在 consumer 协程里读写。
+        /** 屏幕上流式原文属于第几句。 */
+        private var shown = -1L
+        /** 已经切走（或当杂音丢掉）的最后一句。 */
+        private var endedUpTo = -1L
+        private var loggedWords = 0
+        /** 句号 → 字幕行 id（临时行是负数，入库后换成库里的 id）。 */
+        private val rows = HashMap<Long, Long>()
+        private val spans = HashMap<Long, Pair<Double, Double>>()
+        private val ends = HashMap<Long, Long>()
+        private val done = HashSet<Long>()
+
+        /** 采集到的最新样本，换成 Rust 的样本坐标（Rust 从第一个推进去的样本数起）。 */
+        private fun nowAt(): Long = capturedSamples.get() - notFedSamples.get() + injected.get()
+        private fun since(sample: Long): Long = (nowAt() - sample).coerceAtLeast(0L) / 16
+
+        fun push(frames: FloatArray) {
+            session.push(frames)
+            val now = SystemClock.elapsedRealtime()
+            if (now - levelAt >= 250L) {
+                levelAt = now
+                val level = rms(frames)
+                _state.update {
+                    if (it.sessionId == sessionId) it.copy(audioLevel = level, speaking = it.partialSrc.isNotEmpty()) else it
+                }
+            }
+        }
+
+        /** 暂停：补 1 秒静音，让 Rust 那边把说到一半的这句切出来。 */
+        fun pause() {
+            injected.addAndGet(16_000)
+            session.push(FloatArray(16_000))
+        }
+
+        /** 输入结束：等 Rust 翻完最后一句、事件都处理完。 */
+        suspend fun finish() {
+            val line = withContext(Dispatchers.IO) {
+                runCatching { session.finish() }.getOrElse { "收尾失败：${it.message}" }
+            }
+            events.close()
+            consumer.join()
+            val open = rows.count { (s, id) -> id < 0 || s !in done }
+            AppLog.d("RustFluid", "结束 $line 没等到句末结果的句子=$open")
+        }
+
+        fun cancel() {
+            events.close()
+            consumer.cancel()
+        }
+
+        override fun onSource(sentence: Long, text: String, words: Int, lastWordSample: Long) {
+            events.trySend { source(sentence, text, words, lastWordSample) }
+        }
+
+        override fun onDraft(sentence: Long, seq: Long, text: String, stableChars: Int, lastWordSample: Long, detail: String) {
+            events.trySend { draft(sentence, seq, text, stableChars, lastWordSample, detail) }
+        }
+
+        override fun onSentenceEnd(sentence: Long, startSample: Long, endSample: Long, reason: String) {
+            events.trySend { sentenceEnd(sentence, startSample, endSample, reason) }
+        }
+
+        override fun onSourceDropped(sentence: Long) {
+            events.trySend {
+                endedUpTo = max(endedUpTo, sentence)
+                if (shown == sentence) clearPartial()
+                AppLog.d("RustFluid", "流式原文是杂音，丢掉 s=$sentence")
+            }
+        }
+
+        override fun onFinalSource(sentence: Long, text: String) {
+            events.trySend { finalSource(sentence, text) }
+        }
+
+        override fun onFinal(sentence: Long, text: String, speechEndSample: Long, detail: String) {
+            events.trySend { finalTranslation(sentence, text, speechEndSample, detail) }
+        }
+
+        override fun onLog(line: String) {
+            events.trySend { AppLog.d("RustFluid", line) }
+        }
+
+        private fun clearPartial() {
+            _state.update {
+                if (it.sessionId == sessionId) it.copy(partialSrc = "", partialTgt = "", partialDraft = false, partialStable = 0) else it
+            }
+        }
+
+        private fun source(s: Long, text: String, words: Int, lastWord: Long) {
+            if (s <= endedUpTo) return
+            val st = _state.value
+            if (st.sessionId != sessionId || !st.running || st.paused) return
+            val fresh = s != shown
+            if (fresh) {
+                shown = s
+                loggedWords = 0
+            }
+            _state.update {
+                if (it.sessionId != sessionId) it
+                else if (fresh || text.isEmpty()) it.copy(partialSrc = text, partialTgt = "", partialDraft = false, partialStable = 0)
+                else it.copy(partialSrc = text)
+            }
+            if (words > loggedWords) {
+                loggedWords = words
+                AppLog.d("RustFluid", "流式原文 s=$s 词=$words 说出→原文上屏=${since(lastWord)}ms 尾=${text.takeLast(16)}")
+            }
+        }
+
+        private fun draft(s: Long, seq: Long, text: String, stable: Int, lastWord: Long, detail: String) {
+            val shownMs = since(lastWord)
+            if (s > endedUpTo && s == shown) {
+                _state.update {
+                    if (it.sessionId != sessionId || !it.running) it
+                    else it.copy(partialTgt = text, partialStable = stable.coerceIn(0, text.length), partialDraft = true)
+                }
+            } else if (s <= endedUpTo && s !in done) {
+                // 切句之后才到的这句增量译文：放进它的临时行，整句译文到了就不再动。
+                rows[s]?.let { id -> updateSegment(id) { if (it.draftTgt || it.tgt.isBlank()) it.copy(tgt = text, draftTgt = true) else it } }
+            }
+            AppLog.d("RustFluid", "增量译文 s=$s #$seq 说出→译文上屏=${shownMs}ms $detail 译=${text.takeLast(20)}")
+        }
+
+        private fun sentenceEnd(s: Long, start: Long, end: Long, reason: String) {
+            endedUpTo = max(endedUpTo, s)
+            val offset = timeOffset()
+            val t0 = start / 16000.0 + offset
+            val t1 = end / 16000.0 + offset
+            spans[s] = t0 to t1
+            ends[s] = end
+            val st = _state.value
+            val src = if (shown == s) st.partialSrc else ""
+            val tgt = if (shown == s) st.partialTgt else ""
+            if (src.isNotBlank()) {
+                val pid = nextTempId.decrementAndGet()
+                rows[s] = pid
+                _state.update {
+                    if (it.sessionId != sessionId) it
+                    else it.copy(
+                        segments = it.segments + LiveSegment(
+                            id = pid, t0 = t0, t1 = t1, srcLang = "", src = src, tgt = tgt, draftTgt = tgt.isNotBlank(),
+                        ),
+                        partialSrc = "", partialTgt = "", partialDraft = false, partialStable = 0,
+                    )
+                }
+            } else if (shown == s) {
+                clearPartial()
+            }
+            AppLog.d(
+                "RustFluid",
+                "分句[$reason] s=$s start=${"%.2f".format(t0)}s len=${"%.2f".format((end - start) / 16000.0)}s " +
+                    "说完→切句=${since(end)}ms 流式原文=${src.length}字",
+            )
+        }
+
+        private suspend fun finalSource(s: Long, text: String) {
+            val pid = rows[s]
+            val (t0, t1) = spans[s] ?: (0.0 to 0.0)
+            val clean = text.trim()
+            if (clean.isEmpty()) {
+                if (pid != null) _state.update { st -> st.copy(segments = st.segments.filterNot { it.id == pid }) }
+                rows.remove(s)
+                return
+            }
+            val lang = if (sourceLangPref != "auto") sourceLangPref else guessLanguage(clean)
+            val id = try {
+                withContext(Dispatchers.IO) { app.db.addSegment(sessionId, t0, t1, lang, clean, null, false) }
+            } catch (t: Throwable) {
+                AppLog.e("RustFluid", "写入字幕失败（可能存储空间不足）", t)
+                nextTempId.decrementAndGet()
+            }
+            rows[s] = id
+            _state.update { st ->
+                if (st.sessionId != sessionId) return@update st
+                val idx = if (pid != null) st.segments.indexOfLast { it.id == pid } else -1
+                val draftTgt = if (idx >= 0) st.segments[idx].tgt else ""
+                val seg = LiveSegment(
+                    id = id, t0 = t0, t1 = t1, srcLang = lang, src = clean, tgt = draftTgt, draftTgt = draftTgt.isNotBlank(),
+                )
+                if (idx >= 0) st.copy(segments = st.segments.toMutableList().also { it[idx] = seg })
+                else st.copy(segments = st.segments + seg)
+            }
+            AppLog.d("RustFluid", "原文上屏 seg=$id s=$s 说完→上屏=${ends[s]?.let { since(it) } ?: -1}ms")
+            if (debugBuild) AppLog.d("RustFluid", "调试原文 seg=$id $clean")
+        }
+
+        private suspend fun finalTranslation(s: Long, text: String, speechEnd: Long, detail: String) {
+            done += s
+            val clean = text.trim()
+            val id = rows[s]
+            val tookMs = since(speechEnd)
+            if (id != null && clean.isNotEmpty()) {
+                updateSegment(id) { it.copy(tgt = clean, draftTgt = false) }
+                if (id > 0) {
+                    runCatching { withContext(Dispatchers.IO) { app.db.updateSegmentTranslation(id, clean) } }
+                        .onFailure { AppLog.e("RustFluid", "写入译文失败 seg=$id", it) }
+                }
+                _state.update { if (it.sessionId == sessionId) it.copy(lastLatencyMs = tookMs) else it }
+            }
+            AppLog.d("RustFluid", "译文完成 seg=${id ?: "-"} s=$s 说完→完成=${tookMs}ms $detail 译=${clean.take(30)}")
+        }
+    }
+
+    // ───────────────────────── 流体模式（仅调试包原型） ─────────────────────────
+
+    /** 加载流式识别模型、起增量翻译协程。模型不在就记一行日志、本场照常走原来的流程。 */
+    private fun startFluid(sessionId: Long): FluidSession? {
+        val fs = FluidSession(sessionId, fluidTune.value, fluidContext.value)
+        val model = fluidModel() ?: run {
+            val dir = FluidAsr.modelDir(app.getExternalFilesDir(null))
+            _state.update { if (it.sessionId == sessionId) it.copy(error = "流体模式：流式识别模型没放好（$dir），本场按原流程") else it }
+            return null
+        }
+        val asr = FluidAsr(model) { p -> onFluidPartial(fs, p) }
+        fs.asr = asr
+        fs.loop = scope.launch(Dispatchers.Default) { fluidTranslateLoop(fs) }
+        fluid = fs
+        _state.update { if (it.sessionId == sessionId) it.copy(fluid = true) else it }
+        AppLog.d(
+            "Fluid",
+            "流体模式开启 session=$sessionId 每${FLUID_STEP_WORDS}词增量翻译 第二版改进=${fs.tune} 带前文=${fs.useContext} " +
+                "识别线程=$fluidRecognizerThreads",
+        )
+        return fs
+    }
+
+    /** 流式识别线程里调用：更新屏幕上的流式原文，每多出约 3 个词交一次增量翻译（只留最新一个，不排队）。 */
+    private fun onFluidPartial(fs: FluidSession, p: FluidAsr.Partial) {
+        if (p.epoch != fs.asr.currentEpoch()) return
+        val st = _state.value
+        if (st.sessionId != fs.sessionId || !st.running || st.paused) return
+        val newEpoch = p.epoch != fs.shownEpoch
+        if (newEpoch) {
+            fs.shownEpoch = p.epoch
+            fs.triggeredWords = 0
+            fs.loggedWords = 0
+        }
+        lastPartialText = p.text
+        _state.update {
+            if (it.sessionId != fs.sessionId) it
+            else if (newEpoch || p.text.isEmpty()) {
+                it.copy(partialSrc = p.text, partialTgt = "", partialDraft = false, partialStable = 0)
+            } else it.copy(partialSrc = p.text)
+        }
+        if (p.text.isEmpty()) return
+        val nowAt = capturedSamples.get() - notFedSamples.get()
+        if (p.words > fs.loggedWords) {
+            fs.loggedWords = p.words
+            AppLog.d(
+                "Fluid",
+                "流式原文 e=${p.epoch} 词=${p.words} 说出→原文上屏=${(nowAt - p.lastWordAt) / 16}ms " +
+                    "音频尾→上屏=${(nowAt - p.audioEnd) / 16}ms 解码=${p.decodeMs}ms 尾=${p.text.takeLast(16)}",
+            )
+        }
+        val clauseEnd = p.text.last() in "，。！？,.!?；;"
+        if (p.words >= FLUID_MIN_WORDS &&
+            (p.words >= fs.triggeredWords + fs.step() || (clauseEnd && p.words > fs.triggeredWords))
+        ) {
+            fs.triggeredWords = p.words
+            fs.latest = FluidJob(p.epoch, ++fs.seq, p.text, p.words, p.lastWordAt, SystemClock.elapsedRealtime())
+            fs.signal.trySend(Unit)
+        }
+    }
+
+    /**
+     * 增量翻译：只翻最新一版原文（中间版本直接跳过），把上两次译文一致的开头当作译文开头喂给模型，只算后面的尾巴。
+     * 句末的整句重译走原来的正式翻译队列，它优先：最终识别或正式翻译在跑/在排队时这里先等。
+     */
+    private suspend fun fluidTranslateLoop(fs: FluidSession) {
+        val prefix = StablePrefix()
+        var prefixEpoch = -1
+        var doneSeq = 0
+        var capCheckedAt = 0L
+        var epochBackground: String? = null
+        // 这一段上一次的完整增量译文：下一次去掉锁定的开头，剩下的当投机解码的猜测。
+        var lastDisplay: String? = null
+        val finalBusy = { finalPending.get() > 0 || translateQueue.inFlightKind() != null || translateQueue.pending() > 0 }
+        for (signal in fs.signal) {
+            while (finalBusy()) delay(25)
+            // 第二版：马上要切句时先不发（发了多半在切句时作废），等停顿过去（接着说）或者切完再看。
+            val holdReason = if (fs.tune) fs.cutSoon else null
+            if (holdReason != null) {
+                val heldEpoch = fs.asr.currentEpoch()
+                val heldAt = SystemClock.elapsedRealtime()
+                while (fs.cutSoon != null && fs.asr.currentEpoch() == heldEpoch &&
+                    SystemClock.elapsedRealtime() - heldAt < FLUID_MAX_HOLD_MS
+                ) {
+                    delay(20)
+                }
+                val heldMs = SystemClock.elapsedRealtime() - heldAt
+                if (fs.asr.currentEpoch() != heldEpoch) {
+                    AppLog.d("Fluid", "增量翻译让路切句 原因=$holdReason 等了${heldMs}ms，这一次不用算了")
+                    continue
+                }
+                AppLog.d("Fluid", "增量翻译等切句 原因=$holdReason 等了${heldMs}ms 没切，接着翻")
+                while (finalBusy()) delay(25)
+            }
+            if (fs.tune && SystemClock.elapsedRealtime() - capCheckedAt >= 2_000L) {
+                capCheckedAt = SystemClock.elapsedRealtime()
+                DeviceThermal.cpuCapRatio()?.let { fs.pacer.onCap(it) }
+            }
+            val job = fs.latest ?: continue
+            if (job.seq == doneSeq) continue
+            if (job.epoch != fs.asr.currentEpoch()) continue
+            val st0 = _state.value
+            if (st0.sessionId != fs.sessionId || !st0.running) continue
+            if (app.settings.value.llmMode == SettingsData.MODE_API) continue
+            val firstInEpoch = job.epoch != prefixEpoch
+            if (firstInEpoch) {
+                prefix.reset()
+                prefixEpoch = job.epoch
+                lastDisplay = null
+                // 背景信息在这一段第一次增量翻译时定下来，后面不再换：换了提示词开头就变了，模型缓存用不上，
+                // 这台平板上预填只有约 30 字/秒，整段重新预填要多等一秒多。
+                epochBackground = if (fs.useContext) fs.context?.takeIf { it.epoch == job.epoch }?.text else null
+            }
+            val skipped = if (doneSeq > 0 && !firstInEpoch) job.seq - doneSeq - 1 else 0
+            doneSeq = job.seq
+            val stable = prefix.stable
+            val background = epochBackground
+            val guess = lastDisplay?.takeIf { it.length > stable.length && it.startsWith(stable) }
+                ?.substring(stable.length)
+                // fluidJoin 在拉丁字母之间补的空格不是模型输出的。
+                ?.let { if (stable.isNotEmpty() && it.startsWith(" ")) it.drop(1) else it }
+            val lang = if (sourceLangPref != "auto") sourceLangPref else guessLanguage(job.text)
+            val started = SystemClock.elapsedRealtime()
+            var firstAt = 0L
+            var lastPush = 0L
+            val sb = StringBuilder()
+            val stale = { job.epoch != fs.asr.currentEpoch() }
+            draftInFlight.incrementAndGet()
+            val tail = try {
+                app.llm.translate(
+                    text = job.text,
+                    srcLang = lang,
+                    target = targetLangPref,
+                    glossary = glossaryText,
+                    maxTokens = FLUID_MAX_TOKENS,
+                    temperature = 0.0f,
+                    allowEmpty = true,
+                    assistantPrefix = stable,
+                    background = background,
+                    draft = guess,
+                ) { piece ->
+                    if (stale()) {
+                        if (!finalTranslating) app.llm.cancelTranslation()
+                        return@translate
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (firstAt == 0L) firstAt = now
+                    sb.append(piece)
+                    if (now - lastPush >= 50L) {
+                        lastPush = now
+                        val shown = fluidJoin(stable, sb.toString())
+                        _state.update {
+                            if (it.sessionId == fs.sessionId && it.running && !stale()) {
+                                it.copy(partialTgt = shown, partialStable = stable.length, partialDraft = true)
+                            } else it
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AppLog.e("Fluid", "增量翻译失败", t)
+                ""
+            } finally {
+                draftInFlight.decrementAndGet()
+            }
+            if (stale()) {
+                AppLog.d("Fluid", "增量译文作废（已切句） e=${job.epoch} 用时=${SystemClock.elapsedRealtime() - started}ms")
+                continue
+            }
+            if (tail.isBlank() && stable.isEmpty()) continue
+            val display = fluidJoin(stable, tail.trim())
+            lastDisplay = display
+            val newStable = prefix.update(display)
+            _state.update {
+                if (it.sessionId == fs.sessionId && it.running && !stale()) {
+                    it.copy(partialTgt = display, partialStable = newStable.length, partialDraft = true)
+                } else it
+            }
+            val done = SystemClock.elapsedRealtime()
+            val nowAt = capturedSamples.get() - notFedSamples.get()
+            AppLog.d(
+                "Fluid",
+                "增量译文 e=${job.epoch} #${job.seq} 词=${job.words} 跳过=$skipped 说出→译文上屏=${(nowAt - job.lastWordAt) / 16}ms " +
+                    "等待=${started - job.createdAt}ms 翻译=${done - started}ms 首字=${if (firstAt > 0) firstAt - started else -1}ms " +
+                    "锁定=${stable.length}→${newStable.length}字 尾=${display.length - stable.length}字 " +
+                    "步长=${fs.step()} 背景=${background?.length ?: 0}字 猜测=${guess?.length ?: 0}字 译=${display.takeLast(20)}",
+            )
+            // 每段第一次增量翻译要从头预填（模型缓存里是上一句的整句重译），比后面几次慢得多，不算进均值。
+            if (fs.tune && !firstInEpoch) fs.pacer.onTranslate(done - started, done)?.let { AppLog.d("Fluid", "增量步长 $it") }
+        }
+    }
+
+    private fun fluidContextText(src: String): String = FluidContextText.of(src)
+
+    /** 锁定的开头 + 新算出来的尾巴；两边都是拉丁字母/数字时中间补一个空格（锁定部分末尾的空格被去掉了）。 */
+    private fun fluidJoin(stable: String, tail: String): String {
+        if (stable.isEmpty() || tail.isEmpty()) return stable + tail
+        val a = stable.last()
+        val b = tail.first()
+        val latin = { c: Char -> c.code < 0x2E80 && c.isLetterOrDigit() }
+        return if (latin(a) && latin(b)) "$stable $tail" else stable + tail
+    }
+
     /**
      * 过滤 SenseVoice 在无人说话或轻微环境杂音（空调、翻页、敲击、远场底噪）下产生的乱码与固定幻觉。
      * 结合 SenseVoice 事件标签、音频能量、时长及重复/单字特征综合判定，尽量做到“杂音不乱出字，正常说话不漏字”。
@@ -3244,6 +3958,17 @@ class LiveController(private val app: App) {
         /** 数人声窗口时最多要求电平高出底噪这么多倍（背景声大时不至于把正常说话挡在门外）。 */
         private const val SPEECH_GATE_MAX_SNR = 1.5f
         private const val DRAFT_MAX_TOKENS = 32
+        /** 流体模式：每多出这么多个词（中文约 2 字一词）交一次增量翻译；至少这么多词才开始翻。 */
+        private const val FLUID_STEP_WORDS = 3
+        private const val FLUID_MIN_WORDS = 2
+        /** 增量翻译只算尾巴，给够一整句的余量即可。 */
+        private const val FLUID_MAX_TOKENS = 96
+        private const val FLUID_ASR_THREADS = 1
+        private const val PREF_FLUID = "fluid"
+        /** 句子不到 5 秒时，电平连续低这么多个窗口（160ms）就算停顿正在形成，先不发新的增量翻译。 */
+        private const val FLUID_HOLD_QUIET_WINDOWS = 5
+        /** 等切句最多等这么久，没切就照常翻。 */
+        private const val FLUID_MAX_HOLD_MS = 1_500L
         /** 实时句「说完→译文首字」超过这么久就算翻译落后，暂停预览和草稿。 */
         private const val LAG_FIRST_TOKEN_MS = 3_000L
         /** 跳过的句子在补上之前显示的轻提示；合并翻译时前面几句的提示（译文在下一句）。 */

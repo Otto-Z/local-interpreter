@@ -262,6 +262,51 @@ object HyMt2Prompt {
     }
 
     /**
+     * 带背景信息的翻译（README「结构化数据 2」写法）：流体模式里长句被强切后，下一段从半句开始，
+     * 把上一段原文当背景信息给模型，只翻【待翻译文本】。有术语时术语放在最前面，写法同 [translation]。
+     */
+    fun translationWithBackground(
+        sourceText: String,
+        srcLang: String,
+        targetLang: String,
+        background: String,
+        terms: List<Pair<String, String>> = emptyList(),
+    ): String {
+        val chinese = isChinese(srcLang) || isChinese(targetLang)
+        val seen = HashSet<String>()
+        val usable = terms
+            .filter { it.first.trim().isNotEmpty() && it.second.trim().isNotEmpty() }
+            .filter { seen.add(it.first.trim()) }
+        val out = StringBuilder()
+        if (chinese) {
+            if (usable.isNotEmpty()) {
+                out.append("参考下面的翻译：\n")
+                for ((source, target) in usable) {
+                    out.append(source.trim()).append(" 翻译成 ").append(target.trim()).append('\n')
+                }
+                out.append('\n')
+            }
+            out.append("【背景信息】\n").append(background.trim()).append("\n\n")
+            out.append("请结合背景信息将以下文本翻译为").append(languageZh(targetLang)).append("。\n\n")
+            out.append("【待翻译文本】\n")
+        } else {
+            if (usable.isNotEmpty()) {
+                out.append("Reference the following translations:\n")
+                for ((source, target) in usable) {
+                    out.append(source.trim()).append(" translates to ").append(target.trim()).append('\n')
+                }
+                out.append('\n')
+            }
+            out.append("[Background Information]\n").append(background.trim()).append("\n\n")
+            out.append("Please translate the following text into ").append(languageEn(targetLang))
+                .append(", taking the provided background information into consideration.\n\n")
+            out.append("[Source Text]\n")
+        }
+        out.append(sourceText.trim())
+        return out.toString()
+    }
+
+    /**
      * 从课程术语表（[com.localinterpreter.tablet.data.Database.glossaryPrompt] 的「术语→译名；术语→译名」）
      * 里挑出这句原文里出现的条目。术语表是按课程语言写的，反方向翻译时（原文里出现的是译名）把这一对倒过来。
      */
@@ -413,7 +458,8 @@ fun formatStats(st: LongArray): String {
     val decodeMs = st[4] / 1000
     val pps = if (st[2] > 0) newTokens * 1_000_000.0 / st[2] else 0.0
     val tps = if (st[4] > 0) st[3] * 1_000_000.0 / st[4] else 0.0
-    return "prompt=${st[0]}(缓存${st[1]}) prefill=${prefillMs}ms(%.0f tok/s) gen=${st[3]} decode=${decodeMs}ms(%.1f tok/s) 首字=${st[5] / 1000}ms"
+    val spec = if (st.size >= 8 && st[6] > 0) " 猜测核对=${st[6]} 猜中=${st[7]}" else ""
+    return "prompt=${st[0]}(缓存${st[1]}) prefill=${prefillMs}ms(%.0f tok/s) gen=${st[3]} decode=${decodeMs}ms(%.1f tok/s) 首字=${st[5] / 1000}ms$spec"
         .let { String.format(java.util.Locale.US, it, pps, tps) }
 }
 
@@ -487,7 +533,10 @@ class LocalLlm(
                 LlamaNative.ensureBackend(libDir)
                 if (gpuLayers > 0) GpuGuard.arm(App.instance, "把翻译模型放进 GPU")
                 val n = LlamaNative.load(path.absolutePath, contextSize, threads, gpuLayers, threadsBatch)
-                if (cpuMask != 0L) n?.setThreadPolicy(cpuMask, 0)
+                if (cpuMask != 0L) {
+                    n?.setThreadPolicy(cpuMask, 0)
+                    AppLog.d("LLM", "$label 计算线程绑核 mask=0x${cpuMask.toString(16)}")
+                }
                 onGpu = (n?.gpuLayers ?: 0) > 0
                 if (onGpu) {
                     // 编译和显存都过了，最后一道坎是第一次在 GPU 上真正跑 kernel。
@@ -550,8 +599,11 @@ class LocalLlm(
         user: String,
         maxTokens: Int,
         temperature: Float,
+        assistantPrefix: String? = null,
         onToken: ((String) -> Unit)? = null,
         background: Boolean = false,
+        /** 投机解码的猜测，见 [LlamaNative.generate]。 */
+        draft: String? = null,
     ): String {
         if (!ensureLoaded()) {
             throw IllegalStateException("$label 模型加载失败（文件损坏或内存不足）")
@@ -566,7 +618,7 @@ class LocalLlm(
                     // 与 withForegroundPriority 互斥：已有用户请求在等这个模型时，本次不再让路。
                     synchronized(priorityLock) { n.setBackground(background && foregroundWaiters == 0) }
                     try {
-                        n.generate(system, user, maxTokens, temperature) { piece ->
+                        n.generate(system, user, maxTokens, temperature, assistantPrefix, draft) { piece ->
                             if (job?.isCancelled == true) n.cancel()
                             onToken?.invoke(piece)
                         }.also {
@@ -1052,6 +1104,18 @@ class LlmService(private val app: App) {
     @Volatile private var warmUpJob: Job? = null
     @Volatile private var translator: LocalLlm? = null
     @Volatile private var translatorPath: String = ""
+    /**
+     * 仅调试包（adb --es li_llm_variant q4/q2/off）：临时换内置翻译模型做对比，不写进设置，App 重启就没了。
+     * null = 按设置里的 modelVariant。
+     */
+    @Volatile var debugVariant: String? = null
+    /**
+     * 内置翻译用上一版译文当猜测做投机解码（贪心解码，结果和不用时一样）。默认关：
+     * 2026-12-10 平板流体模式实测（sim_norm.wav，开讲半分钟就降频），猜中只有 36–49%，
+     * 降频后一次核对几个猜测比逐个解码贵，Q4 句末整句重翻反而慢 0.25–0.35 秒、三元持平或略慢。
+     * 仅调试包可以用 adb --ez li_spec true 打开做对比，不保存。
+     */
+    @Volatile var speculative: Boolean = false
     @Volatile private var translatorThreads: Int = 0
     @Volatile private var translatorUseGpu: Boolean = false
     @Volatile private var assistant: LocalLlm? = null
@@ -1099,8 +1163,9 @@ class LlmService(private val app: App) {
     }
 
     private fun localTranslator(s: SettingsData = app.settings.value): LocalLlm? {
-        val file = app.models.translatorModel(s.modelVariant)
-        val kind = app.models.kindFor(s.modelVariant)
+        val variant = debugVariant ?: s.modelVariant
+        val file = app.models.translatorModel(variant)
+        val kind = app.models.kindFor(variant)
         val problem = app.models.fileProblem(kind)
         if (problem != null) {
             _translatorStatus.value = "翻译模型异常：$problem"
@@ -1109,7 +1174,7 @@ class LlmService(private val app: App) {
         }
         val path = file.absolutePath
         // 只有翻译模型上 GPU：识别（sherpa-onnx）和助教都留在 CPU，三者互不抢同一块硬件。
-        val gpu = s.useGpu && gpuEligible(s)
+        val gpu = s.useGpu && variant == "q4"
         if (translator?.loaded == true && translatorPath == path &&
             translatorThreads == s.llmThreads && translatorUseGpu == gpu
         ) return translator
@@ -1120,7 +1185,12 @@ class LlmService(private val app: App) {
                 val old = translator
                 // 翻译只处理「一句原文 + 可选术语表」，1536 已经宽裕；再大只会让 KV 分配/拷贝变慢。
                 // prefill 也用同样的线程数：骁龙 8 Gen 2 实测 4/4 最快，原生层默认的 prefill 6 线程反而慢。
-                translator = LocalLlm(file, 1536, s.llmThreads, "Hy-MT2", gpu, threadsBatch = s.llmThreads)
+                // 计算线程每次推理都绑到性能核：MIUI 负载上来后会把 App 的线程池线程挤到 2~3 个大核上
+                // （4,7 或 4-5,7），4 个计算线程抢 2~3 个核时互相空等，解码从 18~24 掉到 6~11 字/秒。
+                translator = LocalLlm(
+                    file, 1536, s.llmThreads, "Hy-MT2", gpu, threadsBatch = s.llmThreads,
+                    cpuMask = if (gpu) 0L else com.localinterpreter.tablet.util.CpuTopology.performanceMask(),
+                )
                 translatorPath = path
                 translatorThreads = s.llmThreads
                 translatorUseGpu = gpu
@@ -1467,6 +1537,15 @@ class LlmService(private val app: App) {
         allowEmpty: Boolean = false,
         config: SettingsData? = null,
         context: String = "",
+        /** 只用于内置模型：强制译文以它开头（流体模式的增量翻译），返回值不含它。 */
+        assistantPrefix: String? = null,
+        /** 只用于内置模型：背景信息（流体模式里上一段原文），用 Hy-MT2 的「背景信息」写法。 */
+        background: String? = null,
+        /**
+         * 只用于内置模型：这句话上一版的译文（不含 [assistantPrefix]），当投机解码的猜测。
+         * 贪心解码下结果和不给一样，猜中的部分一次核对完，省掉逐字解码的时间。
+         */
+        draft: String? = null,
         onToken: ((String) -> Unit)? = null,
     ): String {
         if (text.isBlank()) return ""
@@ -1475,7 +1554,7 @@ class LlmService(private val app: App) {
         AppLog.d(
             "LLM",
             "翻译请求 mode=${s.llmMode} " +
-                "model=${if (s.llmMode == SettingsData.MODE_API) s.apiModel else "Hy-MT2/${s.modelVariant}"} " +
+                "model=${if (s.llmMode == SettingsData.MODE_API) s.apiModel else "Hy-MT2/${debugVariant ?: s.modelVariant}"} " +
                 "base=${if (s.llmMode == SettingsData.MODE_API) s.apiBaseUrl else "local"} " +
                 "src=$srcLang target=$tgt text=${text.length}字 ctx=${context.length}字 glossary=${glossary.length}字",
         )
@@ -1500,7 +1579,12 @@ class LlmService(private val app: App) {
             // 固定的「将以下文本翻译为…：\n\n」前缀每句都一样，始终命中 KV 前缀缓存。
             system = ""
             val src = srcLang.takeIf { it.isNotBlank() && it != "auto" } ?: Langs.guessLanguage(text)
-            userPrompt = HyMt2Prompt.translation(text, src, tgt, HyMt2Prompt.termsFor(text, glossary))
+            val terms = HyMt2Prompt.termsFor(text, glossary)
+            userPrompt = if (background.isNullOrBlank()) {
+                HyMt2Prompt.translation(text, src, tgt, terms)
+            } else {
+                HyMt2Prompt.translationWithBackground(text, src, tgt, background, terms)
+            }
         }
         val filter = ThinkStreamFilter()
         val stream: ((String) -> Unit)? = if (onToken == null) null else { piece ->
@@ -1542,7 +1626,12 @@ class LlmService(private val app: App) {
                         activeLocal.set(llm)
                         translatorLock.withLock {
                             _translatorStatus.value = if (llm.loaded) "内置模型就绪" else "加载中…"
-                            val out = llm.generate(system, userPrompt, maxTokens, temperature, stream)
+                            val out = llm.generate(
+                                system, userPrompt, maxTokens, temperature,
+                                assistantPrefix = assistantPrefix?.takeIf { it.isNotEmpty() },
+                                onToken = stream,
+                                draft = draft?.takeIf { speculative && it.isNotBlank() },
+                            )
                             if (llm.loaded) _translatorStatus.value = "内置模型就绪"
                             out
                         }
@@ -1662,7 +1751,7 @@ class LlmService(private val app: App) {
                                     throw RuntimeException("助教模型加载失败（文件损坏或内存不足）")
                                 }
                                 _assistantStatus.value = "${llm.label} 就绪"
-                                llm.generate(system, prompt, maxTokens, temperature, stream, background)
+                                llm.generate(system, prompt, maxTokens, temperature, onToken = stream, background = background)
                             }
                         }
                         // 用户主动发起的请求：让排在前面、正在让路的后台生成全速跑完，别挡着用户。

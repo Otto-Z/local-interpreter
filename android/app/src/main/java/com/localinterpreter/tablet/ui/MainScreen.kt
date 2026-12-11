@@ -1545,7 +1545,21 @@ private fun PartialRow(live: LiveState, draftEnabled: Boolean, fontSizeSp: Int, 
             )
         }
         Spacer(Modifier.height(4.dp))
-        if (live.partialTgt.isNotBlank()) {
+        if (live.partialTgt.isNotBlank() && live.fluid) {
+            // 流体模式（仅调试包）：锁定的开头正常显示，后面可能还会改的尾巴浅色。
+            val stableLen = live.partialStable.coerceAtMost(live.partialTgt.length)
+            val onSurface = MaterialTheme.colorScheme.onSurface
+            Text(
+                androidx.compose.ui.text.buildAnnotatedString {
+                    append(live.partialTgt.substring(0, stableLen))
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = onSurface.copy(alpha = 0.42f)))
+                    append(live.partialTgt.substring(stableLen))
+                    pop()
+                },
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = (fontSizeSp - 1).coerceAtLeast(15).sp),
+                color = onSurface,
+            )
+        } else if (live.partialTgt.isNotBlank()) {
             Text(
                 live.partialTgt,
                 style = MaterialTheme.typography.bodyLarge.copy(

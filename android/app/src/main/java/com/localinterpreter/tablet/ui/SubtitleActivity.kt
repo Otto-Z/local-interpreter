@@ -116,9 +116,10 @@ private fun SubtitleScreen(
             ) { showHud = !showHud }
             .padding(horizontal = 44.dp, vertical = 24.dp),
     ) {
+        val hasPartial = live.partialSrc.isNotBlank() || live.partialTgt.isNotBlank()
         val lines = buildList {
             addAll(live.segments.takeLast(settings.subtitleLines.coerceIn(1, 4)))
-            if (live.partialSrc.isNotBlank() || live.partialTgt.isNotBlank()) {
+            if (hasPartial) {
                 add(
                     LiveSegment(
                         id = -1,
@@ -183,7 +184,23 @@ private fun SubtitleScreen(
                                 else if (seg.src.isNotBlank()) "…"
                                 else ""
                             }
-                            Text(
+                            if (live.fluid && hasPartial && isLatest && seg.tgt.isNotBlank()) {
+                                // 流体模式（仅调试包）：锁定的开头正常亮色，后面可能还会改的尾巴浅色。
+                                val stableLen = live.partialStable.coerceIn(0, seg.tgt.length)
+                                val bright = Color(0xFFF6F8FB)
+                                Text(
+                                    androidx.compose.ui.text.buildAnnotatedString {
+                                        append(seg.tgt.substring(0, stableLen))
+                                        pushStyle(androidx.compose.ui.text.SpanStyle(color = bright.copy(alpha = 0.45f)))
+                                        append(seg.tgt.substring(stableLen))
+                                        pop()
+                                    },
+                                    color = bright,
+                                    fontSize = settings.subtitleSize.sp,
+                                    lineHeight = (settings.subtitleSize * 1.32).sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            } else Text(
                                 displayTgt,
                                 color = when {
                                     seg.tgt.isBlank() -> Color(0xFF6B7480)

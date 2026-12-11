@@ -28,7 +28,8 @@ import java.io.File
  *     --es li_bench "q2:4,q2:5:pin,q4:4:gpu" --ei li_bench_rounds 2
  * 每项配置为「模型(q2|q4):线程数[:gpu][:pin][:bN][:short|:noctx]」；pin = 推理线程只用性能核，
  * bN = prefill 用 N 个线程，short/noctx/off/offbg = 提示词形式（见下），
- * asr = 测速同时在后台循环跑语音识别（模拟上课时识别和翻译抢 CPU）。
+ * asr = 测速同时在后台循环跑语音识别（模拟上课时识别和翻译抢 CPU），
+ * spec = 投机解码一致性对照（见 specCheck），例如 --es li_bench "q2:4:pin:off:spec"。
  * 结果写进诊断日志（标签 Bench）和 files/bench.txt。
  */
 object DevBench {
@@ -174,6 +175,10 @@ object DevBench {
                 }
                 // 预热：让固定前缀进入 KV 缓存，GPU 顺便编译/加载 kernel。
                 llm.generate(system, userPrompt("Hello.", ""), 8, 0f)
+                if ("spec" in parts) {
+                    specCheck(llm, raw, system, { userPrompt(it, "") }, rounds)
+                    continue
+                }
                 if ("asr" in parts) asrLoad = startAsrLoad(app).also { it.ready.await() }
                 val total = mutableListOf<Long>()
                 val first = mutableListOf<Long>()
@@ -228,6 +233,71 @@ object DevBench {
         }
         runCatching { File(app.filesDir, "bench.txt").appendText(summary + "\n") }
         AppLog.d("Bench", "完成\n$summary")
+    }
+
+    /**
+     * 投机解码一致性对照：每句先翻前 60% 的词（当「半句猜测」），再不带猜测翻整句两遍（第二遍提示词全在
+     * 缓存里，和后面几种条件一样，拿它当基准），然后分别带「完全一样的猜测」「半句的译文」「中间删掉一段
+     * 的译文」各翻一遍；再按流体增量的用法锁定基准译文的前一半，不带/带猜测各翻一遍。逐字比较，
+     * 记下耗时和猜中数。贪心解码下这几种结果应该和基准一字不差。
+     */
+    private suspend fun specCheck(llm: LocalLlm, raw: String, system: String, prompt: (String) -> String, rounds: Int) {
+        class Acc { var ms = 0L; var decUs = 0L; var n = 0; var checked = 0L; var hit = 0L; var same = 0 }
+        val names = listOf("不猜", "全猜中", "半句译文", "删一段", "锁前半不猜", "锁前半猜后半")
+        val acc = names.associateWith { Acc() }
+        var repeatSame = 0
+        var total = 0
+        repeat(rounds) { round ->
+            for ((i, text) in SENTENCES.withIndex()) {
+                val user = prompt(text)
+                val maxTokens = (text.length * 3 + 48).coerceIn(64, 280)
+                suspend fun gen(name: String?, u: String, draft: String?, prefix: String? = null, ref: String? = null): String {
+                    val t0 = System.nanoTime()
+                    val out = llm.generate(system, u, maxTokens, 0f, assistantPrefix = prefix, draft = draft)
+                    val ms = (System.nanoTime() - t0) / 1_000_000
+                    val st = llm.lastStats
+                    if (name != null && st != null) {
+                        acc.getValue(name).apply {
+                            this.ms += ms; decUs += st[4]; n++
+                            if (st.size >= 8) { checked += st[6]; hit += st[7] }
+                            if (ref == null || out == ref) same++
+                        }
+                        if (ref != null && out != ref) {
+                            AppLog.d("Bench", "投机对照 不一致 $raw #$i $name：「$out」‖ 基准「$ref」")
+                        }
+                    }
+                    return out
+                }
+                val words = text.split(' ')
+                val half = gen(null, prompt(words.take((words.size * 0.6).toInt().coerceAtLeast(1)).joinToString(" ")), null)
+                val first = gen(null, user, null)
+                val base = gen("不猜", user, null)
+                total++
+                if (first == base) repeatSame++ else AppLog.d("Bench", "投机对照 同提示词两次不带猜测结果不同 #$i「$first」‖「$base」")
+                gen("全猜中", user, base, ref = base)
+                gen("半句译文", user, half, ref = base)
+                val cut = base.length / 3
+                gen("删一段", user, base.take(cut) + base.drop(cut * 2), ref = base)
+                val lock = base.take(base.length / 2)
+                val tail0 = gen("锁前半不猜", user, null, prefix = lock)
+                gen("锁前半猜后半", user, base.drop(lock.length), prefix = lock, ref = tail0)
+                if (round == 0) AppLog.d("Bench", "投机对照 $raw #$i 基准「$base」半句「$half」")
+            }
+        }
+        val summary = buildString {
+            appendLine("投机对照 $raw 句数=$total 同提示词两次不带猜测一致=$repeatSame/$total")
+            for (name in names) {
+                val a = acc.getValue(name)
+                val n = a.n.coerceAtLeast(1)
+                appendLine(
+                    String.format(
+                        java.util.Locale.US, "  %-8s 平均 %4dms 解码 %4dms 核对 %4d 猜中 %4d 和基准一致 %d/%d",
+                        name, a.ms / n, a.decUs / 1000 / n, a.checked, a.hit, a.same, a.n,
+                    ),
+                )
+            }
+        }
+        AppLog.d("Bench", summary)
     }
 
     private class AsrLoad(

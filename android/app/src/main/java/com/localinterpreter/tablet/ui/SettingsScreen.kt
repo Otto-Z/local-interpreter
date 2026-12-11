@@ -1344,6 +1344,17 @@ fun SettingsScreen(
                                                 checked = settings.latencyProbe,
                                                 onChange = { v -> app.settings.update { it.copy(latencyProbe = v) } },
                                             )
+                                            // 仅可调试安装包：流体模式原型入口（默认开，记住上次的选择）。
+                                            if (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                                                val fluidOn by app.live.fluidDebug.collectAsStateWithLifecycle()
+                                                SwitchRow(
+                                                    title = "流体模式（调试原型）",
+                                                    subtitle = "边听边出原文、每约 3 个词更新译文，句末整句重译替换；下一场同传生效。" +
+                                                        "需要先把流式识别模型放进 Android/data/…/files/fluid/xasr",
+                                                    checked = fluidOn,
+                                                    onChange = { v -> app.live.fluidDebug.value = v },
+                                                )
+                                            }
                                             Spacer(Modifier.height(6.dp))
                                             Row(
                                                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

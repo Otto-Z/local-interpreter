@@ -119,7 +119,16 @@ pub fn pin_threads_named(name: &str, cpus: &[usize]) -> PinReport {
             continue;
         }
         report.threads += 1;
-        if thread_cpus(tid).is_some_and(|have| widened(&have, &want)) {
+        // The task's own mask from /proc; the syscall's answer leaves out paused cores, so from
+        // it only extra cores can be told apart from Qualcomm's core_ctl parking.
+        let drifted = match std::fs::read_to_string(entry.path().join("status"))
+            .ok()
+            .and_then(|st| allowed_list(&st))
+        {
+            Some(have) => have != want,
+            None => thread_cpus(tid).is_some_and(|have| widened(&have, &want)),
+        };
+        if drifted {
             report.drifted += 1;
         }
         if !pin_thread(tid, &want) {
@@ -127,6 +136,24 @@ pub fn pin_threads_named(name: &str, cpus: &[usize]) -> PinReport {
         }
     }
     report
+}
+
+/// `Cpus_allowed_list` of a `/proc/<pid>/task/<tid>/status`, e.g. `0-4,6-7`.
+fn allowed_list(status: &str) -> Option<Vec<usize>> {
+    let list = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?
+        .trim();
+    let mut cpus = Vec::new();
+    for part in list.split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => cpus.extend(a.trim().parse::<usize>().ok()?..=b.trim().parse().ok()?),
+            None => cpus.push(part.trim().parse().ok()?),
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    Some(cpus)
 }
 
 /// Whether `have` allows a core outside the sorted `want`. Fewer cores is not a change: paused
@@ -181,21 +208,31 @@ fn pin_thread(_tid: i32, _cpus: &[usize]) -> bool {
     false
 }
 
-/// The lowest "frequency cap / maximum frequency" over the CPU clusters (1.0 = not capped).
-/// Xiaomi's thermal limit shows up here (0.9–1 → 0.5–0.6) while Android's thermal status stays 0.
-/// `None` when it can't be read.
+/// The lowest "frequency cap / highest frequency" over the CPU clusters (1.0 = not capped).
+/// Xiaomi's thermal limit shows up here (→ 0.5–0.6) while Android's thermal status stays 0.
+/// The highest frequency is the top of `scaling_available_frequencies` where listed: the 8 Gen 2's
+/// prime core reports `cpuinfo_max_freq` 3.19 GHz but normally runs capped at 2.96 GHz, which
+/// against `cpuinfo_max_freq` read as 93% on a cool tablet. `None` when it can't be read.
 pub fn cpu_cap_ratio() -> Option<f32> {
     let dir = std::fs::read_dir("/sys/devices/system/cpu/cpufreq").ok()?;
-    let read = |p: &std::path::Path, f: &str| -> Option<u64> {
-        std::fs::read_to_string(p.join(f)).ok()?.trim().parse().ok()
+    let read = |p: &std::path::Path, f: &str| -> Option<String> {
+        std::fs::read_to_string(p.join(f)).ok()
     };
+    let num = |s: Option<String>| -> Option<u64> { s?.trim().parse().ok() };
     dir.flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("policy"))
         .filter_map(|e| {
             let p = e.path();
-            let cap = read(&p, "scaling_max_freq")?;
-            let top = read(&p, "cpuinfo_max_freq").filter(|&t| t > 0)?;
-            Some(cap as f32 / top as f32)
+            let cap = num(read(&p, "scaling_max_freq"))?;
+            let top = read(&p, "scaling_available_frequencies")
+                .and_then(|l| {
+                    l.split_whitespace()
+                        .filter_map(|f| f.parse::<u64>().ok())
+                        .max()
+                })
+                .or_else(|| num(read(&p, "cpuinfo_max_freq")))
+                .filter(|&t| t > 0)?;
+            Some((cap as f32 / top as f32).min(1.0))
         })
         .min_by(f32::total_cmp)
 }
@@ -268,6 +305,20 @@ mod tests {
             pin_threads_named("li-pin-test-thread-long", &[]),
             PinReport::default()
         );
+    }
+
+    #[test]
+    fn reads_the_allowed_list_from_task_status() {
+        let st = "Name:\tfluid-translate\nCpus_allowed:\tf8\nCpus_allowed_list:\t3-7\n";
+        assert_eq!(allowed_list(st), Some(vec![3, 4, 5, 6, 7]));
+        let st = "Cpus_allowed_list:\t0-4,6-7\nMems_allowed:\t1\n";
+        assert_eq!(allowed_list(st), Some(vec![0, 1, 2, 3, 4, 6, 7]));
+        assert_eq!(allowed_list("Cpus_allowed_list:\t5\n"), Some(vec![5]));
+        assert_eq!(allowed_list("Name:\tx\n"), None);
+        if cfg!(target_os = "linux") {
+            let me = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            assert_eq!(allowed_list(&me), current_thread_cpus());
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ plugins {
 
 // Rust 核心（core-ffi + 本地引擎：流体模式的整条流程）。每次构建前由 buildRustCore 跑 scripts/build_android_core.sh，
 // 把 liblocal_interpreter_core.so 和它的 UniFFI Kotlin 绑定放进 build/rustCore（cargo 只重编改过的部分）。
-// 需要装好 Rust（rustup，带 aarch64-linux-android）。-PrustCore=<目录> 直接用现成的（scripts/build_li_bench_android.sh
+// 需要装好 Rust（rustup，带 aarch64-linux-android）和 CMake（PATH 上没有就用 Android SDK 自带的）。-PrustCore=<目录> 直接用现成的（scripts/build_li_bench_android.sh
 // 的输出：里面有 liblocal_interpreter_core.so 和 kotlin/），不跑 cargo。
 val prebuiltRustCore: File? = project.findProperty("rustCore")?.toString()?.takeIf { it.isNotBlank() }?.let { file(it) }
 val rustCoreOut: File = layout.buildDirectory.dir("rustCore").get().asFile
@@ -162,7 +162,11 @@ val buildRustCore = if (prebuiltRustCore != null) {
         val repoRoot = rootProject.projectDir.parentFile
         workingDir = repoRoot
         commandLine("bash", File(repoRoot, "scripts/build_android_core.sh").path, rustCoreOut.path)
-        doFirst { environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath) }
+        doFirst {
+            environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+            // 脚本在 PATH 上找不到 cmake 时，用这里的 cmake/<版本>/bin（AGP 编 App 自己的 C++ 用的就是它）。
+            environment("ANDROID_HOME", android.sdkDirectory.absolutePath)
+        }
         outputs.dir(rustCoreOut)
         // cargo 自己判断要不要重编；交给 Gradle 判断就得把整个 core/ 和 vendored llama.cpp 都当输入。
         outputs.upToDateWhen { false }

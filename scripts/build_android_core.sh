@@ -12,8 +12,9 @@ set -euo pipefail
 # The Gradle task `buildRustCore` (android/app/build.gradle.kts) runs this before every build;
 # cargo only rebuilds what changed.
 #
-# Needs: Rust (rustup) with the aarch64-linux-android target, and ANDROID_NDK_HOME (Gradle passes
-# the app's NDK).
+# Needs: Rust (rustup) with the aarch64-linux-android target, CMake (llama-sys builds the vendored
+# llama.cpp; the Android SDK's CMake is used when none is on PATH), and ANDROID_NDK_HOME (Gradle
+# passes the app's NDK).
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -24,12 +25,35 @@ export ANDROID_NDK_HOME
 API_LEVEL="${ANDROID_API_LEVEL:-29}"
 export ANDROID_PLATFORM="android-${API_LEVEL}"
 
-# Gradle started from an IDE may not have the login shell's PATH.
-export PATH="$HOME/.cargo/bin:$PATH"
-command -v cargo >/dev/null || { echo "cargo not found: install Rust (https://rustup.rs)" >&2; exit 1; }
+# Gradle started from an IDE or a non-login shell may not have the login shell's PATH (on macOS the
+# Homebrew paths come from ~/.zprofile). rustup's cargo goes first; Homebrew's own `rust` formula
+# has no Android standard library.
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+for dir in /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin /opt/homebrew/bin /usr/local/bin; do
+  [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]] && PATH="$PATH:$dir"
+done
+command -v cargo >/dev/null || { echo "cargo not found: install Rust with rustup (https://rustup.rs)" >&2; exit 1; }
 if command -v rustup >/dev/null; then
   rustup target list --installed | grep -qx aarch64-linux-android || rustup target add aarch64-linux-android
+elif [[ ! -d "$(rustc --print sysroot)/lib/rustlib/aarch64-linux-android" ]]; then
+  echo "$(command -v cargo) has no aarch64-linux-android target and rustup is not installed: install Rust with rustup (https://rustup.rs)" >&2
+  exit 1
 fi
+
+# CMake: the one on PATH, else the newest the Android SDK has (Android Studio installs it for the
+# app's own native build). The SDK is the NDK's grandparent, or ANDROID_HOME / ANDROID_SDK_ROOT.
+if ! command -v cmake >/dev/null; then
+  for sdk in "$(dirname "$(dirname "$ANDROID_NDK_HOME")")" "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+    [[ -n "$sdk" ]] || continue
+    for bin in "$sdk"/cmake/*/bin; do
+      [[ -x "$bin/cmake" ]] && SDK_CMAKE_BIN="$bin"
+    done
+    [[ -n "${SDK_CMAKE_BIN:-}" ]] && break
+  done
+  [[ -n "${SDK_CMAKE_BIN:-}" ]] || { echo "cmake not found: install CMake, or the Android SDK's CMake (SDK Manager → SDK Tools)" >&2; exit 1; }
+  export PATH="$SDK_CMAKE_BIN:$PATH"
+fi
+echo "cargo: $(command -v cargo)  cmake: $(command -v cmake) ($(cmake --version | head -n1))"
 
 # Plain cargo with the NDK's clang, as scripts/build_li_bench_android.sh does.
 HOST_TAG=$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" | head -n1 || true)

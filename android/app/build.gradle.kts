@@ -34,6 +34,19 @@ android {
                 if (enableVulkan) {
                     arguments += "-DLOCAL_ENABLE_VULKAN=ON"
                 }
+                // 实验性 Adreno GPU 翻译（llama.cpp OpenCL 后端）。需要 Khronos OpenCL 头文件和一个用来链接的
+                // libOpenCL.so（目录结构：include/CL/*.h、lib/libOpenCL.so），CI 里现场编译；运行时用设备自带的驱动。
+                val enableOpenCL = (project.findProperty("enableOpenCL")?.toString()?.toBoolean() == true)
+                if (enableOpenCL) {
+                    val sdk = (project.findProperty("openclSdkDir")?.toString() ?: System.getenv("OPENCL_SDK_DIR"))
+                        ?.takeIf { it.isNotBlank() }
+                        ?: throw GradleException("enableOpenCL=true 需要 -PopenclSdkDir=<含 include/CL 与 lib/libOpenCL.so 的目录>")
+                    arguments += listOf(
+                        "-DLOCAL_ENABLE_OPENCL=ON",
+                        "-DOpenCL_INCLUDE_DIR=$sdk/include",
+                        "-DOpenCL_LIBRARY=$sdk/lib/libOpenCL.so",
+                    )
+                }
                 cppFlags += "-O3"
             }
         }
@@ -55,6 +68,9 @@ android {
             // 必须解压 .so 到 nativeLibraryDir，供 llama.cpp 的 ggml_backend_load_all_from_path
             // 在运行期按当前设备 CPU 特性自动加载最快的 dotprod/fp16/i8mm/sve2 后端。
             useLegacyPackaging = true
+            // GPU 模块编译时链接的是 Khronos ICD Loader，AGP 会把它当依赖一起打包。必须排除：
+            // 包里一旦带了 libOpenCL.so，系统会优先加载它而不是平板自带的高通驱动，GPU 就永远不可用。
+            excludes += "**/libOpenCL.so"
         }
     }
 

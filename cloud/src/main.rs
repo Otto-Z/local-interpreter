@@ -32,6 +32,10 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "local-interpreter/state.json.gz".into()),
+        allow_unauthenticated: matches!(
+            std::env::var("ALLOW_UNAUTHENTICATED").as_deref(),
+            Ok("1") | Ok("true")
+        ),
     };
 
     let state = AppState::init(cfg).await?;

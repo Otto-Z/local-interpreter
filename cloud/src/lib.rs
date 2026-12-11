@@ -13,8 +13,9 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -30,7 +31,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -44,6 +44,10 @@ pub struct CloudConfig {
     pub allowed_emails: Vec<String>,
     pub gcs_bucket: Option<String>,
     pub gcs_object: String,
+    /// Explicit opt-in to run with NO authentication at all (local development only).
+    /// Without it the server refuses to start unless a token or an email whitelist is configured,
+    /// so a forgotten `SYNC_AUTH_TOKEN` can never silently expose every lesson to the internet.
+    pub allow_unauthenticated: bool,
 }
 
 impl Default for CloudConfig {
@@ -54,6 +58,7 @@ impl Default for CloudConfig {
             allowed_emails: Vec::new(),
             gcs_bucket: None,
             gcs_object: "local-interpreter/state.json.gz".to_string(),
+            allow_unauthenticated: false,
         }
     }
 }
@@ -73,6 +78,8 @@ pub struct AppState {
     pub cfg: CloudConfig,
     /// Maps `"<kind>:<id>" -> server_seq` for lossless monotonic pull pagination.
     pub seq_state: Arc<Mutex<SeqIndex>>,
+    /// Serialises snapshot uploads so an older snapshot can never overwrite a newer one in GCS.
+    persist_lock: Arc<Mutex<()>>,
     http: Client,
 }
 
@@ -102,6 +109,23 @@ impl AppState {
     const SEQ_META_KEY: &'static str = "cloud_seq_index";
 
     pub async fn init(cfg: CloudConfig) -> anyhow::Result<Self> {
+        if cfg.auth_token.is_empty() && cfg.allowed_emails.is_empty() {
+            if !cfg.allow_unauthenticated {
+                anyhow::bail!(
+                    "refusing to start without authentication: set SYNC_AUTH_TOKEN (recommended) \
+                     and/or ALLOWED_EMAILS, or set ALLOW_UNAUTHENTICATED=1 for local development"
+                );
+            }
+            warn!("running WITHOUT authentication (ALLOW_UNAUTHENTICATED) — never expose this instance publicly");
+        } else if cfg.auth_token.is_empty() {
+            warn!(
+                "ALLOWED_EMAILS is the only auth: the x-goog-authenticated-user-email header is only \
+                 trustworthy when ALL traffic passes through Cloud IAP (ingress restricted to the load \
+                 balancer). Set SYNC_AUTH_TOKEN as well unless that is guaranteed."
+            );
+        } else if cfg.auth_token.len() < 16 {
+            warn!("SYNC_AUTH_TOKEN is shorter than 16 characters — use e.g. `openssl rand -hex 24`");
+        }
         let store = match &cfg.db_path {
             Some(path) => Store::open(path, "cloud-server")?,
             None => Store::open_in_memory("cloud-server")?,
@@ -118,6 +142,7 @@ impl AppState {
             store,
             cfg,
             seq_state: Arc::new(Mutex::new(initial_seq)),
+            persist_lock: Arc::new(Mutex::new(())),
             http,
         };
         // Restore state from GCS if configured (Cloud Run cold start).
@@ -130,6 +155,7 @@ impl AppState {
     }
 
     async fn persist_state(&self) {
+        let _guard = self.persist_lock.lock().await;
         if let Ok(json) = {
             let idx = self.seq_state.lock().await;
             serde_json::to_string(&*idx)
@@ -242,11 +268,8 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
+    // No CORS layer on purpose: the PWA is served from this same origin and native clients do
+    // not use CORS, so other websites get no cross-origin read access to the API.
     Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(serve_index))
@@ -261,8 +284,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/search", get(search_knowledge))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(CompressionLayer::new())
-        .layer(cors)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// Baseline hardening headers for the PWA and API responses.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
+}
+
+/// Log the real error server-side and return an opaque message (no SQL / path details to clients).
+fn internal_error(context: &str, e: impl std::fmt::Display) -> Response {
+    error!("{context}: {e}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
 }
 
 fn check_auth(cfg: &CloudConfig, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
@@ -298,15 +337,15 @@ fn check_auth(cfg: &CloudConfig, headers: &HeaderMap) -> Result<(), (StatusCode,
     Ok(())
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
+/// Compares `candidate` against `secret` in time that depends only on `secret.len()`,
+/// so neither the secret's content nor its length leaks through response timing.
+fn constant_time_eq(candidate: &str, secret: &str) -> bool {
+    let cb = candidate.as_bytes();
+    let sb = secret.as_bytes();
+    let mut diff = cb.len() ^ sb.len();
+    for (i, &y) in sb.iter().enumerate() {
+        let x = cb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
     }
     diff == 0
 }
@@ -358,9 +397,7 @@ async fn sync_push(
 
     let report = match state.store.apply_changeset(&cs) {
         Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-        }
+        Err(e) => return internal_error("sync push failed", e),
     };
 
     let server_cursor = {
@@ -432,7 +469,7 @@ async fn sync_pull(
 
     let all = match state.store.export_changes_since(0) {
         Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return internal_error("sync pull failed", e),
     };
 
     let mut out = ChangeSet::empty("cloud-server", since);
@@ -505,7 +542,7 @@ async fn get_knowledge(State(state): State<AppState>, headers: HeaderMap) -> Res
     })();
     match res {
         Ok(payload) => Json(payload).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => internal_error("knowledge overview failed", e),
     }
 }
 
@@ -528,7 +565,7 @@ async fn get_session_detail(
     let session = match state.store.get_session(&id) {
         Ok(Some(s)) if s.deleted_at.is_none() => s,
         Ok(_) => return (StatusCode::NOT_FOUND, "session not found").into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return internal_error("session lookup failed", e),
     };
     let segments = state.store.list_segments(&id).unwrap_or_default();
     let bookmarks = state.store.list_bookmarks(Some(&id)).unwrap_or_default();
@@ -556,6 +593,9 @@ async fn update_session_note(
     if let Err(err) = check_auth(&state.cfg, &headers) {
         return err.into_response();
     }
+    if body.user_note.chars().count() > MAX_NOTE_CHARS {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "note too long").into_response();
+    }
     match state.store.update_session_user_note(&id, &body.user_note) {
         Ok(session) => {
             state.seq_state.lock().await.bump("session", &session.id);
@@ -582,6 +622,21 @@ async fn toggle_bookmark(
     if let Err(err) = check_auth(&state.cfg, &headers) {
         return err.into_response();
     }
+    if body.note.chars().count() > MAX_NOTE_CHARS {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "note too long").into_response();
+    }
+    // Only bookmark segments that really belong to a live session, otherwise any typo'd id
+    // creates an orphan bookmark that is then synced to every device.
+    match state.store.get_session(&body.session_id) {
+        Ok(Some(s)) if s.deleted_at.is_none() => {}
+        Ok(_) => return (StatusCode::NOT_FOUND, "session not found").into_response(),
+        Err(e) => return internal_error("session lookup failed", e),
+    }
+    match state.store.list_segments(&body.session_id) {
+        Ok(segs) if segs.iter().any(|s| s.id == body.segment_id) => {}
+        Ok(_) => return (StatusCode::NOT_FOUND, "segment not found").into_response(),
+        Err(e) => return internal_error("segment lookup failed", e),
+    }
     match state
         .store
         .toggle_bookmark(&body.session_id, &body.segment_id, &body.note)
@@ -606,6 +661,11 @@ fn default_search_limit() -> usize {
     40
 }
 
+const MAX_SEARCH_LIMIT: usize = 100;
+const MAX_SEARCH_QUERY_CHARS: usize = 200;
+/// Review notes are short text; cap them so one request cannot bloat every device's database.
+const MAX_NOTE_CHARS: usize = 20_000;
+
 async fn search_knowledge(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -614,9 +674,11 @@ async fn search_knowledge(
     if let Err(err) = check_auth(&state.cfg, &headers) {
         return err.into_response();
     }
-    match state.store.search(&q.q, q.limit) {
+    // Bound both knobs: an unbounded limit / multi-megabyte pattern makes LIKE scans a cheap DoS.
+    let query: String = q.q.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    match state.store.search(&query, q.limit.clamp(1, MAX_SEARCH_LIMIT)) {
         Ok(hits) => Json::<Vec<SearchHit>>(hits).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => internal_error("search failed", e),
     }
 }
 
@@ -646,6 +708,7 @@ mod tests {
             allowed_emails: Vec::new(),
             gcs_bucket: None,
             gcs_object: String::new(),
+            allow_unauthenticated: false,
         };
         let state = AppState::init(cfg).await.unwrap();
         let app = build_router(state);
@@ -808,6 +871,47 @@ mod tests {
         // 7. PWA static assets serve properly
         let html = http.get(format!("{base_url}/")).send().await.unwrap().text().await.unwrap();
         assert!(html.contains("apple-mobile-web-app-capable"));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_start_without_any_auth_unless_explicitly_allowed() {
+        assert!(AppState::init(CloudConfig::default()).await.is_err());
+        let open = CloudConfig {
+            allow_unauthenticated: true,
+            ..CloudConfig::default()
+        };
+        assert!(AppState::init(open).await.is_ok());
+    }
+
+    #[test]
+    fn token_comparison_rejects_prefixes_and_extensions() {
+        assert!(constant_time_eq("secret-token", "secret-token"));
+        assert!(!constant_time_eq("secret-toke", "secret-token"));
+        assert!(!constant_time_eq("secret-token-x", "secret-token"));
+        assert!(!constant_time_eq("", "secret-token"));
+    }
+
+    #[tokio::test]
+    async fn bookmark_toggle_rejects_unknown_session_and_search_limit_is_clamped() {
+        let base_url = spawn_test_server("tok-0123456789abcdef").await;
+        let http = Client::new();
+        let res = http
+            .post(format!("{base_url}/api/v1/bookmarks/toggle"))
+            .bearer_auth("tok-0123456789abcdef")
+            .json(&serde_json::json!({ "session_id": "nope", "segment_id": "nope" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let res = http
+            .get(format!("{base_url}/api/v1/search?q=x&limit=999999999"))
+            .bearer_auth("tok-0123456789abcdef")
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
     }
 
     #[tokio::test]

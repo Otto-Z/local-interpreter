@@ -17,6 +17,7 @@ import com.localinterpreter.tablet.audio.SystemAudioCapture
 import com.localinterpreter.tablet.audio.WavUtil
 import com.localinterpreter.tablet.data.Database
 import com.localinterpreter.tablet.data.SettingsData
+import com.localinterpreter.tablet.llm.LlamaNative
 import com.localinterpreter.tablet.llm.Prompts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -141,8 +142,29 @@ class LiveController(private val app: App) {
         )
     }
 
+    @Volatile private var foregroundGateBroken = false
+
+    /**
+     * 有句子在等最终识别/本地翻译时，让后台助教生成（课堂要点、自动问答、校对）原地暂停，把 CPU 留给字幕。
+     * 翻译生成本身在 native 层自动占位；这里补上「识别中」和「排队中」两段。10 秒自动过期，不会卡死助教。
+     * API 翻译不占本机 CPU，所以只在最终识别期间让路。
+     */
+    private fun holdAssistantForSubtitles() {
+        if (foregroundGateBroken) return
+        val cpuBusy = finalPending.get() > 0 ||
+            (translatePending.get() > 0 && app.settings.value.llmMode == SettingsData.MODE_BUILTIN)
+        try {
+            LlamaNative.holdForeground(if (cpuBusy) 10_000L else 0L)
+        } catch (t: Throwable) {
+            // llama-jni 在这台设备上加载失败（只用 API 时不影响上课），之后不再尝试。
+            foregroundGateBroken = true
+            AppLog.e("Live", "前台优先闸门不可用：${t.javaClass.simpleName}")
+        }
+    }
+
     private fun refreshPendingQueue() {
         val total = (finalPending.get() + translatePending.get()).coerceAtLeast(0)
+        holdAssistantForSubtitles()
         if (_state.value.pendingQueue != total) {
             _state.update { if (it.pendingQueue == total) it else it.copy(pendingQueue = total) }
         }
@@ -1645,6 +1667,8 @@ class LiveController(private val app: App) {
             val text = try {
                 app.llm.analyze(
                     Prompts.QA_SYSTEM, prompt, maxTokens = 420, temperature = 0.3f,
+                    // 自动捕获的提问在后台回答，不抢字幕的算力；用户手动提问照常全速。
+                    background = !job.manual,
                 ) { piece ->
                     sb.append(piece)
                     updateQuestion(job.localId) { it.copy(answer = sb.toString()) }
@@ -1699,6 +1723,7 @@ class LiveController(private val app: App) {
                     app.llm.analyze(
                         "你是课堂助教。只根据给定内容回答，用中文给出 2–4 句直接答案，不要复述记录，不要输出来源标签。",
                         prompt, 320, 0.2f,
+                        background = !job.manual,
                     )
                 }.getOrNull()
                 if (!retry.isNullOrBlank()) answer = retry.trim()
@@ -1785,7 +1810,9 @@ class LiveController(private val app: App) {
             _state.update { it.copy(assistantBusy = true) }
             val sb = StringBuilder()
             try {
-                val text = app.llm.analyze(Prompts.SUMMARY_SYSTEM, prompt, maxTokens = 300, temperature = 0.3f) { piece ->
+                val text = app.llm.analyze(
+                    Prompts.SUMMARY_SYSTEM, prompt, maxTokens = 300, temperature = 0.3f, background = true,
+                ) { piece ->
                     sb.append(piece)
                     if (_state.value.sessionId == sessionAtStart) {
                         _state.update { it.copy(summary = sb.toString()) }

@@ -1,7 +1,10 @@
 // Runs the generated Kotlin bindings (JNA) against the Linux build of local_interpreter_core with
 // the `local-engine` feature, the same surface the Android app will call. See README.md.
 plugins { kotlin("jvm") version "2.0.21" }
-repositories { mavenCentral() }
+repositories {
+    maven("https://maven-central.storage-download.googleapis.com/maven2/")
+    mavenCentral()
+}
 dependencies {
     implementation("net.java.dev.jna:jna:5.14.0")
     testImplementation("junit:junit:4.13.2")

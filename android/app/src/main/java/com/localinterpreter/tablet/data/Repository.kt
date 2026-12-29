@@ -104,13 +104,14 @@ class Repository(private val context: Context, private val db: Database) {
         }
     }
 
-    fun deleteCourse(id: Long) {
+    /** [propagate] = false：只从本机移除，不把删除同步到别的设备（见 Database.deleteCourse）。 */
+    fun deleteCourse(id: Long, propagate: Boolean = true) {
         val materials = db.listMaterials(id)
         materials.forEach {
             db.deleteMaterial(it.id)
             runCatching { File(it.path).delete() }
         }
-        db.deleteCourse(id)
+        db.deleteCourse(id, recordForSync = propagate)
     }
 
     private fun extractPdf(file: File): List<Pair<Int, String>> {
@@ -448,18 +449,20 @@ class Repository(private val context: Context, private val db: Database) {
         var removed = 0
         for (s in db.listSessions(null, "", 5000)) {
             if (s.startedAt < cutoff && s.status != "running") {
-                deleteSession(s.id)
+                // 按存储策略清理只是给平板腾地方：别的设备和云端的那份留着，不推删除标记。
+                deleteSession(s.id, propagate = false)
                 removed++
             }
         }
         return removed
     }
 
-    fun deleteSession(id: Long, force: Boolean = false) {
+    /** [propagate] = false：只从本机移除，不把删除同步到别的设备（见 Database.deleteSession）。 */
+    fun deleteSession(id: Long, force: Boolean = false, propagate: Boolean = true) {
         if (!force && db.getSession(id)?.status == "running") {
             throw IllegalStateException("这次课正在进行中，请先结束同传再删除")
         }
-        val paths = db.deleteSession(id)
+        val paths = db.deleteSession(id, recordForSync = propagate)
         paths.forEach { runCatching { File(it).delete() } }
         File(audioRoot, "session_$id").deleteRecursively()
     }

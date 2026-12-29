@@ -123,11 +123,11 @@ jobs:
           echo "name=${VERSION_NAME:-2.4.0}" >> "$GITHUB_OUTPUT"
           echo "code=${VERSION_CODE:-18}" >> "$GITHUB_OUTPUT"
 
-      - name: Build signed Release APK
+      - name: Build signed Release APK and run unit tests
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon --console=plain \
+          ./gradlew :app:assembleRelease :app:testReleaseUnitTest --no-daemon --console=plain \
             -PenableOpenCL=true -PopenclSdkDir="$OPENCL_SDK_DIR"
 
       - name: Prepare & verify APK artifact
@@ -174,10 +174,11 @@ jobs:
           - 使用项目统一签名密钥，支持直接覆盖升级旧版本，历史课次、模型与设置自动保留。
 
           ### 版本亮点
+          - **流体模式（实验）**：「设置 → 模型 → 流体模式」先下载流式识别模型（x-asr，约 130MB，从 sherpa-onnx 官方 GitHub Release 下载，校验 SHA-256 后解压），再打开开关，下一场同传就边说边出原文、每多出约 3 个词更新一次译文，一句说完再整句重译替换。整条流程在 App 自带的 Rust 核心里跑；只支持内置翻译模型，更费电、更容易发热降频。
           - **实时字幕不再越拖越落后**：长句在停顿最安静处切开、切口带 0.6 秒上文重新识别并去重；翻译排队封顶，落后时先暂停预览译文，空闲时自动补译，课后还能在课次详情里手动「补译」漏掉的句子。
           - **翻译提速**：改用 Hy-MT2 官方提示词、去掉前文参考，默认 Q4_K_M 翻译模型（1.1GB）和 4 个计算线程，翻译线程每次推理都绑到性能核，降频时也更稳；1.25bit 三元模型仍可在设置里切换。
           - **实验性 GPU 翻译**：「设置 → 翻译与助教」可试用 llama.cpp OpenCL（Adreno）加速翻译。
-          - **内置 Rust 核心**：App 自带本地引擎的 Rust 核心，为后续的「流体翻译」（边说边出原文和译文）做准备；正式版里流体模式暂未开放。
+          - **内置 Rust 核心**：App 自带本地引擎的 Rust 核心，流体模式就跑在它上面。
           - 浮字幕双栏 / 卡片布局、Google Cloud 跨端同步等功能照旧。
           EOF
           )

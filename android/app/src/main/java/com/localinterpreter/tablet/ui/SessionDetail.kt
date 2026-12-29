@@ -911,7 +911,7 @@ fun SessionDetailPane(
     if (showDelete) {
         ConfirmDialog(
             title = "删除课次",
-            message = "删除这次课的字幕、录音、问答和复习题，无法恢复。",
+            message = "删除这次课的字幕、录音、问答和复习题，无法恢复。开着云端同步的话，这台平板上录的课次下次同步时也会从 Mac 和 iPhone 上删掉。",
             confirmText = "删除",
             danger = true,
             onConfirm = {

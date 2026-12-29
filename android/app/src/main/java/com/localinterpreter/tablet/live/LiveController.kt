@@ -87,9 +87,9 @@ data class LiveState(
     val partialSrc: String = "",
     val partialTgt: String = "",
     val partialDraft: Boolean = false,
-    /** 流体模式（仅调试包）：[partialTgt] 开头这么多字已经锁定不会再变，后面的尾巴可能还会改（界面显示成浅色）。 */
+    /** 流体模式：[partialTgt] 开头这么多字已经锁定不会再变，后面的尾巴可能还会改（界面显示成浅色）。 */
     val partialStable: Int = 0,
-    /** 本场开着流体模式（仅调试包）。 */
+    /** 本场开着流体模式。 */
     val fluid: Boolean = false,
     val summary: String = "",
     val questions: List<LiveQuestion> = emptyList(),
@@ -266,36 +266,61 @@ class LiveController(private val app: App) {
         app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
     }
     /**
-     * 仅调试包：流体模式原型开关（x-asr 流式原文 + Hy-MT2 增量译文，句末仍用 SenseVoice + 整句重译替换）。
-     * 调试包默认打开并记住上次的选择（存在 debug 偏好里，App 重启后不变）；正式包里永远不生效。下一场同传开始时读取。
+     * 流体模式开关（x-asr 流式原文 + Hy-MT2 增量译文，句末仍用 SenseVoice + 整句重译替换）。
+     * 调试包默认开，正式包默认关；都记住上次的选择（存在 debug 偏好里，名字是原型时留下的）。下一场同传开始时读取，
+     * 还要流式识别模型和内置翻译模型都在才真的开（见 [fluidUsable]）。
      */
-    val fluidDebug = MutableStateFlow(false)
+    val fluidMode = MutableStateFlow(false)
     private val debugPrefs by lazy { app.getSharedPreferences("debug", android.content.Context.MODE_PRIVATE) }
-    /** 仅调试包：流式识别（x-asr）用几个线程，默认 [FLUID_ASR_THREADS]。不保存；换了之后下一场同传开始时重新加载模型。 */
+    /** 只在调试包里可调：流式识别（x-asr）用几个线程，默认 [FLUID_ASR_THREADS]。不保存；换了之后下一场同传开始时重新加载模型。 */
     val fluidAsrThreads = MutableStateFlow(FLUID_ASR_THREADS)
     /**
-     * 仅调试包：流体模式第二版的改进（快切句时不发新的增量翻译、翻译变慢时放慢步长）。
+     * 只在调试包里可调（正式包用默认值）：流体模式第二版的改进（快切句时不发新的增量翻译、翻译变慢时放慢步长）。
      * 关掉就是第一版的行为，用来对比；默认开。「带前文」另有开关 [fluidContext]。
      */
     val fluidTune = MutableStateFlow(true)
     /**
-     * 仅调试包：强切/长句切分后的下一段带上一段半句原文当背景信息。实测（2026-12-10）弊大于利，默认关：
+     * 只在调试包里可调（正式包用默认值）：强切/长句切分后的下一段带上一段半句原文当背景信息。实测（2026-12-10）弊大于利，默认关：
      * 背景让整句重译用不上模型缓存（预填多 0.6 秒），草稿和整句译文差得更多，1.8B 模型还会把背景也翻出来。
      */
     val fluidContext = MutableStateFlow(false)
     /**
-     * 仅调试包：流体模式整条流程走 Rust 核心（见 [RustFluid]）。默认开、记住上次的选择；关掉就是 App 自己的 Kotlin
+     * 只在调试包里可调（正式包用默认值）：流体模式整条流程走 Rust 核心（见 [RustFluid]）。默认开、记住上次的选择；关掉就是 App 自己的 Kotlin
      * 流程，用来对比（--ez li_fluid_rust false 或设置页开关）。下一场同传生效；打开时就在后台加载 Rust 那边的模型。
      * 2026-12-10 平板实测两边速度一样（sim_norm.wav 48 句，说出→译文中位 1012 对 1029ms）。
      */
     val fluidRust = MutableStateFlow(true)
     private val rustLoadLock = Any()
+    /** Rust 核心的模型加载过（关开关时才需要释放；没加载过就不碰 Rust 核心）。只在 [rustLoadLock] 里读写。 */
+    private var rustLoaded = false
     /** 本场流体模式的流式识别；null = 没开。 */
     @Volatile private var fluid: FluidSession? = null
     /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
     private var fluidRecognizer: com.k2fsa.sherpa.onnx.OnlineRecognizer? = null
     private var fluidRecognizerThreads = 0
     private val fluidModelLock = Any()
+
+    /**
+     * 这场能不能开流体模式：开关开着、流式识别模型在（App 里下载的，或调试时 adb push 的）、
+     * 用的是内置翻译、识别和翻译模型都下载好了（Rust 核心和 App 自己的流程都要直接加载它们）。
+     */
+    private fun fluidUsable(): Boolean {
+        if (!fluidMode.value) return false
+        val s = app.settings.value
+        if (s.llmMode != SettingsData.MODE_BUILTIN) return false
+        val variant = app.llm.debugVariant ?: s.modelVariant
+        return app.models.streamingAsrReady() && app.models.asrReady() && app.models.translatorReady(variant)
+    }
+
+    /** 删除流式识别模型前调用：不在同传时释放 App 这边加载的那份（Rust 核心那份下一场换配置时自己重载）。 */
+    fun releaseFluidModel() {
+        synchronized(fluidModelLock) {
+            if (fluid == null) {
+                fluidRecognizer?.release()
+                fluidRecognizer = null
+            }
+        }
+    }
 
     private fun fluidModel(): com.k2fsa.sherpa.onnx.OnlineRecognizer? = synchronized(fluidModelLock) {
         val threads = fluidAsrThreads.value
@@ -304,7 +329,7 @@ class LiveController(private val app: App) {
             fluidRecognizer?.release()
             fluidRecognizer = null
         }
-        fluidRecognizer ?: FluidAsr.loadRecognizer(FluidAsr.modelDir(app.getExternalFilesDir(null)), threads)
+        fluidRecognizer ?: FluidAsr.loadRecognizer(app.models.streamingAsrDir(), threads)
             .also {
                 fluidRecognizer = it
                 fluidRecognizerThreads = threads
@@ -312,29 +337,30 @@ class LiveController(private val app: App) {
     }
 
     init {
+        fluidMode.value = debugPrefs.getBoolean(PREF_FLUID, debugBuild)
         if (debugBuild) {
-            fluidDebug.value = debugPrefs.getBoolean(PREF_FLUID, true)
             fluidRust.value = debugPrefs.getBoolean(PREF_FLUID_RUST, true)
             scope.launch(Dispatchers.IO) {
                 fluidRust.collect { on ->
                     debugPrefs.edit().putBoolean(PREF_FLUID_RUST, on).apply()
-                    if (on && fluidDebug.value) rustEngine()
+                    if (on && fluidUsable()) rustEngine()
                 }
             }
-            scope.launch(Dispatchers.IO) {
-                fluidDebug.collect { on ->
-                    debugPrefs.edit().putBoolean(PREF_FLUID, on).apply()
-                    // 走 Rust 核心时 App 自己的流式识别模型用不上，开场时也会被释放，这里就不预加载了。
-                    if (on && fluidRust.value && RustFluid.engine != null) {
-                        rustEngine()
-                    } else if (on) {
-                        fluidModel()
-                    } else synchronized(fluidModelLock) {
-                        if (fluid == null) {
-                            fluidRecognizer?.release()
-                            fluidRecognizer = null
-                        }
-                    }
+        }
+        scope.launch(Dispatchers.IO) {
+            fluidMode.collect { on ->
+                debugPrefs.edit().putBoolean(PREF_FLUID, on).apply()
+                // 打开时（含 App 启动时本来就开着）在后台先把模型加载好，开场不用等；模型不全就什么都不做。
+                // 走 Rust 核心时 App 自己的流式识别模型用不上，开场时也会被释放，这里就不预加载了。
+                if (on && !fluidUsable()) {
+                    AppLog.d("Fluid", "流体模式开着，但流式识别/识别/内置翻译模型不全或用的是 API 翻译，先不加载")
+                } else if (on && fluidRust.value && RustFluid.engine != null) {
+                    rustEngine()
+                } else if (on) {
+                    fluidModel()
+                } else {
+                    releaseFluidModel()
+                    releaseRustEngine()
                 }
             }
         }
@@ -691,7 +717,7 @@ class LiveController(private val app: App) {
                     throw kotlinx.coroutines.CancellationException("start cancelled")
                 }
                 if (rustFluidPlanned(source)) {
-                    // 仅调试包：这场流体模式走 Rust 核心，翻译模型由 Rust 自己加载。App 这份不预热、已加载的卸掉，
+                    // 这场流体模式走 Rust 核心，翻译模型由 Rust 自己加载。App 这份不预热、已加载的卸掉，
                     // 免得两份 Hy-MT2 同时占内存（2026-12-10 实测总 PSS 4.5GB）；之后的普通同传用到时会重新加载。
                     app.llm.unloadTranslator()
                 } else {
@@ -873,12 +899,13 @@ class LiveController(private val app: App) {
         // 上一次长句切分的切点：紧接着它的下一段送识别时，前面带上 0.6 秒上文，切口处的词才认得出来。
         var splitCutAt = -1L
         bufferEpoch++
-        // 仅调试包：流体模式。流式识别和增量翻译都挂在这场上，场次结束时在 finally 里释放。
-        // 仅调试包：流体模式整条走 Rust 核心（--ez li_fluid_rust true）；包里没带 Rust 核心或加载失败就退回上面这套。
-        val rustLive = if (debugBuild && fluidDebug.value && fluidRust.value && !fileMode) {
+        // 流体模式。流式识别和增量翻译都挂在这场上，场次结束时在 finally 里释放。
+        // 默认整条走 Rust 核心（调试包可用 --ez li_fluid_rust false 关）；包里没带 Rust 核心或加载失败就退回 App 自己那套。
+        val fluidOn = !fileMode && fluidUsable()
+        val rustLive = if (fluidOn && fluidRust.value) {
             startRustFluid(sessionId, calibrated.takeIf { it in 0.0005f..0.03f }) { pausedTotalMs / 1000.0 }
         } else null
-        val fluidSession = if (rustLive == null && debugBuild && fluidDebug.value && !fileMode) startFluid(sessionId) else null
+        val fluidSession = if (rustLive == null && fluidOn) startFluid(sessionId) else null
 
         fun fed(): Long = windowCount * window
 
@@ -3325,7 +3352,10 @@ class LiveController(private val app: App) {
     private fun guessLanguage(text: String): String =
         com.localinterpreter.tablet.llm.Langs.guessLanguage(text)
 
-    // ───────────────────────── 流体模式走 Rust 核心（仅调试包） ─────────────────────────
+    // ───────────────────────── 流体模式走 Rust 核心 ─────────────────────────
+
+    /** 日志里带的一小段原文/译文：只有可调试安装包才写字，正式包只记字数（不记录课堂内容）。 */
+    private fun peek(text: String): String = if (debugBuild) text else "(${text.length}字)"
 
     /** 加载（或沿用）Rust 核心的模型。null = 包里没带 Rust 核心或加载失败（原因写进日志）。 */
     private fun rustEngine(): RustFluidEngine? = synchronized(rustLoadLock) {
@@ -3337,7 +3367,7 @@ class LiveController(private val app: App) {
         val variant = app.llm.debugVariant ?: s.modelVariant
         val config = RustFluidConfig(
             libDir = app.applicationInfo.nativeLibraryDir,
-            streamingAsrDir = FluidAsr.modelDir(app.getExternalFilesDir(null)).absolutePath,
+            streamingAsrDir = app.models.streamingAsrDir().absolutePath,
             streamingAsrThreads = fluidAsrThreads.value,
             vadModel = app.models.sileroVad.absolutePath,
             pauseMs = s.pauseMs,
@@ -3350,6 +3380,7 @@ class LiveController(private val app: App) {
         val started = SystemClock.elapsedRealtime()
         try {
             val backend = engine.load(config)
+            rustLoaded = true
             AppLog.d(
                 "RustFluid",
                 "Rust 核心模型就绪 用时=${SystemClock.elapsedRealtime() - started}ms 翻译模型=$variant " +
@@ -3362,9 +3393,20 @@ class LiveController(private val app: App) {
         }
     }
 
-    /** 这一场会不会走 Rust 核心（开关都开着、包里带了 Rust 核心、不是文件转写）。 */
+    /** 关掉流体模式时释放 Rust 核心加载的模型（光翻译模型就约 1.1GB）；同传进行中就先留着，下次关的时候再放。 */
+    private fun releaseRustEngine() {
+        synchronized(rustLoadLock) {
+            val st = _state.value
+            if (!rustLoaded || st.running || st.starting || st.stopping) return
+            RustFluid.engine?.unload()
+            rustLoaded = false
+            AppLog.d("RustFluid", "流体模式关了，释放 Rust 核心的模型")
+        }
+    }
+
+    /** 这一场会不会走 Rust 核心（流体模式能开、Rust 开关开着、包里带了 Rust 核心、不是文件转写）。 */
     private fun rustFluidPlanned(source: LiveSource): Boolean =
-        debugBuild && fluidDebug.value && fluidRust.value && source != LiveSource.FILE && RustFluid.engine != null
+        source != LiveSource.FILE && fluidUsable() && fluidRust.value && RustFluid.engine != null
 
     /** 开一场走 Rust 核心的流体模式。null = 用不了（界面上提示），本场退回 App 自己的流体模式。 */
     private fun startRustFluid(sessionId: Long, noiseFloor: Float?, timeOffset: () -> Double): RustLive? {
@@ -3536,7 +3578,7 @@ class LiveController(private val app: App) {
             }
             if (words > loggedWords) {
                 loggedWords = words
-                AppLog.d("RustFluid", "流式原文 s=$s 词=$words 说出→原文上屏=${since(lastWord)}ms 尾=${text.takeLast(16)}")
+                AppLog.d("RustFluid", "流式原文 s=$s 词=$words 说出→原文上屏=${since(lastWord)}ms 尾=${peek(text.takeLast(16))}")
             }
         }
 
@@ -3551,7 +3593,7 @@ class LiveController(private val app: App) {
                 // 切句之后才到的这句增量译文：放进它的临时行，整句译文到了就不再动。
                 rows[s]?.let { id -> updateSegment(id) { if (it.draftTgt || it.tgt.isBlank()) it.copy(tgt = text, draftTgt = true) else it } }
             }
-            AppLog.d("RustFluid", "增量译文 s=$s #$seq 说出→译文上屏=${shownMs}ms $detail 译=${text.takeLast(20)}")
+            AppLog.d("RustFluid", "增量译文 s=$s #$seq 说出→译文上屏=${shownMs}ms $detail 译=${peek(text.takeLast(20))}")
         }
 
         private fun sentenceEnd(s: Long, start: Long, end: Long, reason: String) {
@@ -3630,18 +3672,17 @@ class LiveController(private val app: App) {
                 }
                 _state.update { if (it.sessionId == sessionId) it.copy(lastLatencyMs = tookMs) else it }
             }
-            AppLog.d("RustFluid", "译文完成 seg=${id ?: "-"} s=$s 说完→完成=${tookMs}ms $detail 译=${clean.take(30)}")
+            AppLog.d("RustFluid", "译文完成 seg=${id ?: "-"} s=$s 说完→完成=${tookMs}ms $detail 译=${peek(clean.take(30))}")
         }
     }
 
-    // ───────────────────────── 流体模式（仅调试包原型） ─────────────────────────
+    // ───────────────────────── 流体模式（App 自己的 Kotlin 流程，Rust 核心用不了时的退路） ─────────────────────────
 
     /** 加载流式识别模型、起增量翻译协程。模型不在就记一行日志、本场照常走原来的流程。 */
     private fun startFluid(sessionId: Long): FluidSession? {
         val fs = FluidSession(sessionId, fluidTune.value, fluidContext.value)
         val model = fluidModel() ?: run {
-            val dir = FluidAsr.modelDir(app.getExternalFilesDir(null))
-            _state.update { if (it.sessionId == sessionId) it.copy(error = "流体模式：流式识别模型没放好（$dir），本场按原流程") else it }
+            _state.update { if (it.sessionId == sessionId) it.copy(error = "流体模式：流式识别模型加载失败，本场按原流程") else it }
             return null
         }
         val asr = FluidAsr(model) { p -> onFluidPartial(fs, p) }
@@ -3682,7 +3723,7 @@ class LiveController(private val app: App) {
             AppLog.d(
                 "Fluid",
                 "流式原文 e=${p.epoch} 词=${p.words} 说出→原文上屏=${(nowAt - p.lastWordAt) / 16}ms " +
-                    "音频尾→上屏=${(nowAt - p.audioEnd) / 16}ms 解码=${p.decodeMs}ms 尾=${p.text.takeLast(16)}",
+                    "音频尾→上屏=${(nowAt - p.audioEnd) / 16}ms 解码=${p.decodeMs}ms 尾=${peek(p.text.takeLast(16))}",
             )
         }
         val clauseEnd = p.text.last() in "，。！？,.!?；;"
@@ -3820,7 +3861,7 @@ class LiveController(private val app: App) {
                 "增量译文 e=${job.epoch} #${job.seq} 词=${job.words} 跳过=$skipped 说出→译文上屏=${(nowAt - job.lastWordAt) / 16}ms " +
                     "等待=${started - job.createdAt}ms 翻译=${done - started}ms 首字=${if (firstAt > 0) firstAt - started else -1}ms " +
                     "锁定=${stable.length}→${newStable.length}字 尾=${display.length - stable.length}字 " +
-                    "步长=${fs.step()} 背景=${background?.length ?: 0}字 猜测=${guess?.length ?: 0}字 译=${display.takeLast(20)}",
+                    "步长=${fs.step()} 背景=${background?.length ?: 0}字 猜测=${guess?.length ?: 0}字 译=${peek(display.takeLast(20))}",
             )
             // 每段第一次增量翻译要从头预填（模型缓存里是上一句的整句重译），比后面几次慢得多，不算进均值。
             if (fs.tune && !firstInEpoch) fs.pacer.onTranslate(done - started, done)?.let { AppLog.d("Fluid", "增量步长 $it") }

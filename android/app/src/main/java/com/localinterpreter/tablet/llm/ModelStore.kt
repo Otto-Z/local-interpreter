@@ -28,6 +28,11 @@ enum class ModelKind(val id: String, val title: String, val detail: String, val 
     TRANSLATOR_LITE("translator_lite", "翻译模型 三元 QAT 1.25bit", "腾讯混元官方三元量化 + QAT（STQ1_0），仅 440MB，省内存（速度比 Q4 慢）", 461_860_800),
     ASSISTANT("assistant", "助教模型 Qwen3-4B", "总结、问答、术语提取，约 2.5GB（可选）", 2_497_000_000),
     ASSISTANT_LITE("assistant_lite", "助教模型 轻量 Qwen2.5-1.5B", "更省内存，约 1.1GB（可选）", 1_117_000_000),
+    /** 流体模式的流式识别模型：从 sherpa-onnx 的 GitHub Release 下 tar.bz2 整包，校验后解出 4 个文件（见 [XAsrPackage]）。 */
+    STREAMING_ASR(
+        "xasr", "流式识别模型 x-asr", "流体模式用：边听边出原文，中英双语带标点；从 GitHub 下载约 130MB，解压后约 160MB",
+        XAsrPackage.ARCHIVE_BYTES,
+    ),
 }
 
 data class DownloadProgress(
@@ -53,6 +58,11 @@ class ModelStore(private val context: Context) {
     private val assistantDir = File(root, "assistant").apply { mkdirs() }
     private val vadDir = File(root, "vad").apply { mkdirs() }
     private val speakerDir = File(root, "speaker").apply { mkdirs() }
+    /** 流式识别模型解压后的目录；解压完整、校验通过才会出现（先解到 xasr.tmp 再改名）。 */
+    private val streamingDir = File(root, "xasr")
+    private val streamingTmpDir = File(root, "xasr.tmp")
+    /** 下载中的整包（downloadFile 先写 .part.tmp，下完改名成这个）；解压成功后删掉。 */
+    private val streamingArchive = File(root, "xasr.tar.bz2.part")
 
     private val _progress = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val progress: StateFlow<Map<String, DownloadProgress>> = _progress.asStateFlow()
@@ -109,6 +119,23 @@ class ModelStore(private val context: Context) {
     fun assistantKind(variant: String = "4b"): ModelKind =
         if (variant == "1.5b") ModelKind.ASSISTANT_LITE else ModelKind.ASSISTANT
 
+    /**
+     * 流体模式加载流式识别模型的目录：App 里下载的（models/xasr）；没有的话，调试时 adb push 到
+     * Android/data/…/files/fluid/xasr 的那份 4 个文件齐了也能用。都没有就返回 App 的目录（加载会报缺文件）。
+     */
+    fun streamingAsrDir(): File {
+        if (isReady(ModelKind.STREAMING_ASR)) return streamingDir
+        val pushed = pushedStreamingDir()
+        return if (pushed != null && XAsrPackage.hasFiles(pushed)) pushed else streamingDir
+    }
+
+    /** 流体模式能不能开：App 里下载好了，或者调试时 adb push 的那份在。 */
+    fun streamingAsrReady(): Boolean =
+        isReady(ModelKind.STREAMING_ASR) || pushedStreamingDir()?.let { XAsrPackage.hasFiles(it) } == true
+
+    private fun pushedStreamingDir(): File? =
+        runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let { File(it, "fluid/xasr") }
+
     fun kindFor(variant: String): ModelKind =
         if (variant == "q2") ModelKind.TRANSLATOR_LITE else ModelKind.TRANSLATOR
 
@@ -118,9 +145,17 @@ class ModelStore(private val context: Context) {
         ModelKind.TRANSLATOR_LITE -> translatorModel("q2")
         ModelKind.ASSISTANT -> assistantModel("4b")
         ModelKind.ASSISTANT_LITE -> assistantModel("1.5b")
+        ModelKind.STREAMING_ASR -> File(streamingDir, XAsrPackage.FILES.first().name)
     }
 
+    /** 已装好的模型占多大（流式识别模型是 4 个文件加起来）。 */
+    fun sizeOnDisk(kind: ModelKind): Long =
+        if (kind == ModelKind.STREAMING_ASR) XAsrPackage.FILES.sumOf { File(streamingDir, it.name).length() }
+        else fileFor(kind).length()
+
     fun isReady(kind: ModelKind): Boolean {
+        // 4 个小文件，每次 stat 一遍就行；大小在解压时已经和哈希一起核对过。
+        if (kind == ModelKind.STREAMING_ASR) return XAsrPackage.isComplete(streamingDir)
         val key = kind.id
         val f = if (kind == ModelKind.SENSEVOICE) senseVoiceModel() else fileFor(kind)
         val size = if (f.exists()) f.length() else 0L
@@ -135,6 +170,13 @@ class ModelStore(private val context: Context) {
     }
 
     fun fileProblem(kind: ModelKind): String? {
+        if (kind == ModelKind.STREAMING_ASR) {
+            if (isReady(kind)) return null
+            if (!streamingDir.exists()) {
+                return if (streamingArchive.exists() || File(root, streamingArchive.name + ".tmp").exists()) "下载未完成" else "未下载"
+            }
+            return "文件不完整，请删除后重新下载"
+        }
         val f = if (kind == ModelKind.SENSEVOICE) senseVoiceModel() else fileFor(kind)
         if (!f.exists()) return "未下载"
         if (f.length() < minBytes(kind)) {
@@ -158,6 +200,7 @@ class ModelStore(private val context: Context) {
         ModelKind.TRANSLATOR_LITE -> 450_000_000L
         ModelKind.ASSISTANT -> 2_300_000_000L
         ModelKind.ASSISTANT_LITE -> 1_050_000_000L
+        ModelKind.STREAMING_ASR -> XAsrPackage.ARCHIVE_BYTES
     }
 
     private fun hasGgufMagic(file: File): Boolean {
@@ -173,7 +216,7 @@ class ModelStore(private val context: Context) {
 
     fun state(kind: ModelKind): DownloadProgress {
         progress.value[kind.id]?.let { return it }
-        return if (isReady(kind)) DownloadProgress("done", fileFor(kind).length(), fileFor(kind).length())
+        return if (isReady(kind)) DownloadProgress("done", sizeOnDisk(kind), sizeOnDisk(kind))
         else DownloadProgress()
     }
 
@@ -186,12 +229,17 @@ class ModelStore(private val context: Context) {
                 val free = runCatching { StatFs(context.filesDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
                 val partialBytes = when (kind) {
                     ModelKind.SENSEVOICE -> File(senseDir, "model.int8.onnx.part.tmp").length()
+                    // 上次下完、解压前被打断的整包也算已下载。
+                    ModelKind.STREAMING_ASR -> maxOf(File(root, streamingArchive.name + ".tmp").length(), streamingArchive.length())
                     else -> File(fileFor(kind).parentFile, fileFor(kind).name + ".part.tmp").length()
                 }
                 val remaining = (kind.approxBytes - partialBytes).coerceAtLeast(0L)
-                if (free < remaining + 150L * 1024 * 1024) {
+                // 流式识别模型下完还要解压：整包和解出来的文件会同时在。
+                val unpack = if (kind == ModelKind.STREAMING_ASR) XAsrPackage.EXTRACTED_BYTES else 0L
+                val need = remaining + unpack + 150L * 1024 * 1024
+                if (free < need) {
                     throw RuntimeException(
-                        "存储空间不足：剩余 ${free / 1_048_576}MB，还需约 ${(remaining + 150L * 1024 * 1024) / 1_048_576}MB"
+                        "存储空间不足：剩余 ${free / 1_048_576}MB，还需约 ${need / 1_048_576}MB"
                     )
                 }
                 setState(kind, DownloadProgress("downloading", partialBytes, kind.approxBytes, "连接中…"))
@@ -200,15 +248,15 @@ class ModelStore(private val context: Context) {
                         val approx = 239_000_000L
                         downloadFile(
                             kind,
-                            "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
-                            "model.int8.onnx", File(senseDir, "model.int8.onnx.part"), mirror, approx
+                            hfUrls("csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17", "model.int8.onnx", mirror),
+                            "model.int8.onnx", File(senseDir, "model.int8.onnx.part"), approx
                         ) { done, total ->
                             setState(kind, DownloadProgress("downloading", done, total, "正在下载识别模型"))
                         }
                         downloadFile(
                             kind,
-                            "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
-                            "tokens.txt", File(senseDir, "tokens.txt.part"), mirror, 0
+                            hfUrls("csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17", "tokens.txt", mirror),
+                            "tokens.txt", File(senseDir, "tokens.txt.part"), 0
                         ) { _, _ -> }
                         val modelPart = File(senseDir, "model.int8.onnx.part")
                         if (modelPart.length() < MIN_SENSEVOICE) {
@@ -219,6 +267,7 @@ class ModelStore(private val context: Context) {
                         if (!modelPart.renameTo(senseVoiceModel())) throw RuntimeException("保存识别模型失败")
                         if (!tokenPart.renameTo(senseVoiceTokens())) throw RuntimeException("保存识别词表失败")
                     }
+                    ModelKind.STREAMING_ASR -> installStreamingAsr(kind)
                     else -> {
                         val file = fileFor(kind)
                         val part = File(file.parentFile, file.name + ".part")
@@ -227,16 +276,16 @@ class ModelStore(private val context: Context) {
                             ModelKind.TRANSLATOR_LITE -> "tencent/Hy-MT2-1.8B-1.25Bit-GGUF"
                             ModelKind.ASSISTANT -> "unsloth/Qwen3-4B-Instruct-2507-GGUF"
                             ModelKind.ASSISTANT_LITE -> "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
-                            ModelKind.SENSEVOICE -> ""
+                            ModelKind.SENSEVOICE, ModelKind.STREAMING_ASR -> ""
                         }
                         val remote = when (kind) {
                             ModelKind.TRANSLATOR -> "Hy-MT2-1.8B-Q4_K_M.gguf"
                             ModelKind.TRANSLATOR_LITE -> "Hy-MT2-1.8B-1.25Bit.gguf"
                             ModelKind.ASSISTANT -> "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
                             ModelKind.ASSISTANT_LITE -> "qwen2.5-1.5b-instruct-q4_k_m.gguf"
-                            ModelKind.SENSEVOICE -> ""
+                            ModelKind.SENSEVOICE, ModelKind.STREAMING_ASR -> ""
                         }
-                        downloadFile(kind, repo, remote, part, mirror, kind.approxBytes) { done, total ->
+                        downloadFile(kind, hfUrls(repo, remote, mirror), remote, part, kind.approxBytes) { done, total ->
                             setState(kind, DownloadProgress("downloading", done, total, "正在下载 ${kind.title}"))
                         }
                         if (part.length() < minBytes(kind) || !hasGgufMagic(part)) {
@@ -246,8 +295,8 @@ class ModelStore(private val context: Context) {
                     }
                 }
                 readyCache.remove(kind.id)
-                setState(kind, DownloadProgress("done", fileFor(kind).length(), fileFor(kind).length(), "已就绪"))
-                AppLog.d("Model", "下载完成 ${kind.id} size=${fileFor(kind).length() / 1_048_576}MB")
+                setState(kind, DownloadProgress("done", sizeOnDisk(kind), sizeOnDisk(kind), "已就绪"))
+                AppLog.d("Model", "下载完成 ${kind.id} size=${sizeOnDisk(kind) / 1_048_576}MB")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 setState(kind, DownloadProgress("idle"))
             } catch (e: Exception) {
@@ -277,6 +326,13 @@ class ModelStore(private val context: Context) {
         calls.remove(kind.id)?.cancel()
         jobs.remove(kind.id)?.cancel()
         when (kind) {
+            ModelKind.STREAMING_ASR -> {
+                streamingDir.deleteRecursively()
+                streamingTmpDir.deleteRecursively()
+                streamingArchive.delete()
+                File(root, streamingArchive.name + ".tmp").delete()
+                File(root, streamingArchive.name + ".tmp.etag").delete()
+            }
             ModelKind.SENSEVOICE -> {
                 senseVoiceModel().delete()
                 senseVoiceTokens().delete()
@@ -322,25 +378,80 @@ class ModelStore(private val context: Context) {
         }
     }
 
+    /** Hugging Face 上一个文件的下载地址：开了国内镜像就先试 hf-mirror.com，失败再回退 huggingface.co。 */
+    private fun hfUrls(repo: String, name: String, mirror: Boolean): List<String> {
+        val hosts = if (mirror) listOf("https://hf-mirror.com", "https://huggingface.co")
+        else listOf("https://huggingface.co")
+        return hosts.map { "$it/$repo/resolve/main/$name?download=true" }
+    }
+
+    /**
+     * 下载流式识别模型：整包下到 [streamingArchive]（断点续传，和别的模型一样），核对整包 SHA-256，
+     * 解压到 xasr.tmp（每个文件再核对一次），最后改名成 xasr、删掉整包。
+     * 解压到一半被杀掉的话，整包还在，下次先核对它，对得上就直接解压，不重新下载。
+     */
+    private suspend fun installStreamingAsr(kind: ModelKind) {
+        val job = currentCoroutineContext()[Job]
+        val active: () -> Boolean = { job?.isActive != false }
+        var archiveOk = false
+        if (streamingArchive.length() == XAsrPackage.ARCHIVE_BYTES) {
+            setState(kind, DownloadProgress("downloading", 0, XAsrPackage.ARCHIVE_BYTES, "正在核对已下载的模型包"))
+            archiveOk = XAsrPackage.sha256(streamingArchive, active) == XAsrPackage.ARCHIVE_SHA256
+            if (!archiveOk) streamingArchive.delete()
+        }
+        if (!archiveOk) {
+            streamingArchive.delete()
+            downloadFile(kind, listOf(XAsrPackage.URL), "xasr.tar.bz2", streamingArchive, XAsrPackage.ARCHIVE_BYTES) { done, total ->
+                setState(kind, DownloadProgress("downloading", done, total, "正在下载流式识别模型"))
+            }
+            setState(kind, DownloadProgress("downloading", 0, XAsrPackage.ARCHIVE_BYTES, "正在核对模型包"))
+            val sha = XAsrPackage.sha256(streamingArchive, active)
+            if (sha != XAsrPackage.ARCHIVE_SHA256) {
+                AppLog.e("Model", "流式识别模型包校验失败 sha256=$sha size=${streamingArchive.length()}")
+                streamingArchive.delete()
+                throw RuntimeException("模型包校验失败（内容和官方发布的不一致），已删除，请重新下载")
+            }
+        }
+        val started = System.currentTimeMillis()
+        setState(kind, DownloadProgress("downloading", 0, XAsrPackage.EXTRACTED_BYTES, "正在解压"))
+        try {
+            streamingArchive.inputStream().use { input ->
+                XAsrPackage.extract(input, streamingTmpDir, isActive = active) { written ->
+                    setState(kind, DownloadProgress("downloading", written, XAsrPackage.EXTRACTED_BYTES, "正在解压"))
+                }
+            }
+        } catch (e: InterruptedException) {
+            streamingTmpDir.deleteRecursively()
+            throw kotlinx.coroutines.CancellationException("cancelled")
+        } catch (e: Exception) {
+            streamingTmpDir.deleteRecursively()
+            // 整包哈希已经对上了还解不出来，多半是存储写坏了；整包留着，重试时直接再解。
+            throw RuntimeException("解压失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        streamingDir.deleteRecursively()
+        if (!streamingTmpDir.renameTo(streamingDir)) {
+            streamingTmpDir.deleteRecursively()
+            throw RuntimeException("保存流式识别模型失败，请检查存储空间")
+        }
+        streamingArchive.delete()
+        AppLog.d("Model", "流式识别模型解压完成 用时=${System.currentTimeMillis() - started}ms")
+    }
+
     private suspend fun downloadFile(
         kind: ModelKind,
-        repo: String,
+        urls: List<String>,
         name: String,
         dest: File,
-        mirror: Boolean,
         expectedTotal: Long,
         onProgress: (Long, Long) -> Unit,
     ) {
-        val hosts = if (mirror) listOf("https://hf-mirror.com", "https://huggingface.co")
-        else listOf("https://huggingface.co")
         var lastError: Exception? = null
         var restarted = false
         var hostIndex = 0
-        while (hostIndex < hosts.size) {
-            val host = hosts[hostIndex]
+        while (hostIndex < urls.size) {
+            val url = urls[hostIndex]
             hostIndex++
             try {
-                val url = "$host/$repo/resolve/main/$name?download=true"
                 val tmp = File(dest.parentFile, dest.name + ".tmp")
                 val stamp = File(dest.parentFile, dest.name + ".tmp.etag")
                 tmp.parentFile?.mkdirs()

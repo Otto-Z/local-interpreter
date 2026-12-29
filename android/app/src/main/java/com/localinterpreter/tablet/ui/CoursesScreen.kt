@@ -350,7 +350,7 @@ fun CoursesScreen(
     if (deleting != null) {
         ConfirmDialog(
             title = "删除课程",
-            message = "删除「${deleting!!.name}」？课次会移到「未分类」；课程资料和术语表会一并删除。",
+            message = "删除「${deleting!!.name}」？课次会移到「未分类」；课程资料和术语表会一并删除。开着云端同步的话，这台平板上建的课程下次同步时也会从其他设备上删掉。",
             confirmText = "删除",
             danger = true,
             onConfirm = {

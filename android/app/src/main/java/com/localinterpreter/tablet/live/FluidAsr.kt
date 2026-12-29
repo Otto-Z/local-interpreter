@@ -13,13 +13,14 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 流体模式（仅调试包原型）的流式识别：x-asr 480ms 中英双语流式模型，边听边出原文。
+ * 流体模式（App 自己的 Kotlin 流程，Rust 核心用不了时的退路）的流式识别：x-asr 480ms 中英双语流式模型，边听边出原文。
  *
  * 音频按绝对样本号（和送进 VAD 的样本同一套坐标）送进来；VAD 那边每切走一句，调用 [rebase]：
  * 流重置，从切点开始把切点之后已经听到的音频重新喂一遍，这样流式原文永远只显示「还没切走的那部分话」。
  * 所有识别在自己的线程里做，回调 [onPartial] 也在这个线程里。
  *
- * 模型文件放在 App 外部私有目录 files/fluid/xasr/（adb push 即可，不进 git、不进安装包）。
+ * 模型在「设置 → 模型 → 流体模式」里下载（ModelStore.streamingAsrDir，见 XAsrPackage）；调试时也可以 adb push 到
+ * App 外部私有目录 files/fluid/xasr/。
  */
 internal class FluidAsr(
     /** 模型由调用方持有（加载要好几秒，跨场次复用），这里只建/释放流。 */
@@ -140,9 +141,6 @@ internal class FluidAsr(
 
     companion object {
         private const val SAMPLE_RATE = 16000
-
-        /** 模型目录：外部私有目录下的 fluid/xasr。 */
-        fun modelDir(filesDir: File?): File = File(filesDir, "fluid/xasr")
 
         /** 加载流式识别模型（第一次约 4 秒）；文件不全或加载失败返回 null。 */
         fun loadRecognizer(dir: File, threads: Int): OnlineRecognizer? {

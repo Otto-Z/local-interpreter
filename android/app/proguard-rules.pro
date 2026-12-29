@@ -20,3 +20,10 @@
 -keep class * implements com.sun.jna.** { *; }
 -keep class uniffi.local_interpreter_core.** { *; }
 -dontwarn com.sun.jna.**
+
+# commons-compress（解压流式识别模型）：只用 bzip2 和 tar，其余格式依赖的可选库不在包里。
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.dec.**
+-dontwarn org.objectweb.asm.**
+-dontwarn org.osgi.**

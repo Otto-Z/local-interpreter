@@ -49,6 +49,13 @@ class RustFluidImpl : RustFluidEngine {
     }
 
     @Synchronized
+    override fun unload() {
+        engine?.close()
+        engine = null
+        engineKey = ""
+    }
+
+    @Synchronized
     override fun start(options: RustFluidOptions, events: RustFluidEvents): RustFluidSession {
         val e = engine ?: error("Rust 核心的模型还没加载")
         val handle = e.startFluid(

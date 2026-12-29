@@ -20,8 +20,8 @@ android {
         applicationId = "com.localinterpreter.tablet"
         minSdk = 29
         targetSdk = 34
-        versionCode = 25
-        versionName = "2.5.6"
+        versionCode = 26
+        versionName = "2.5.7"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -136,6 +136,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // 解压流式识别模型的 tar.bz2（sherpa-onnx 只发这种包）。1.25.0 是最后一个不带 commons-io/lang3/codec
+    // 依赖的版本；只用 bzip2 和 tar，输入先核对过官方 SHA-256。
+    implementation("org.apache.commons:commons-compress:1.25.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     // UniFFI 的 Kotlin 绑定靠 JNA 调 Rust 核心。
     implementation("net.java.dev.jna:jna:5.14.0@aar")

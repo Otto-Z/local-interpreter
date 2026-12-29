@@ -82,7 +82,8 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
               title TEXT DEFAULT '',
               title_source TEXT DEFAULT '',
               summary TEXT DEFAULT '',
-              status TEXT DEFAULT 'running'
+              status TEXT DEFAULT 'running',
+              updated_at INTEGER DEFAULT 0
             )
             """.trimIndent()
         )
@@ -190,6 +191,19 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
             )
             """.trimIndent()
         )
+        // 本机删掉的、可能已经同步出去的记录：下次同步推一条删除标记（见 CloudSyncClient），推完清掉。
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sync_deletions(
+              kind TEXT NOT NULL,
+              local_id INTEGER NOT NULL,
+              started_at INTEGER DEFAULT 0,
+              parent_id INTEGER DEFAULT 0,
+              deleted_at INTEGER NOT NULL,
+              PRIMARY KEY(kind, local_id)
+            )
+            """.trimIndent()
+        )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sessions_course ON sessions(course_id, started_at)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_segments_session ON segments(session_id, t0)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chunks_course ON material_chunks(course_id)")
@@ -239,10 +253,12 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         writableDatabase.update("courses", cv, "id=?", arrayOf(id.toString()))
     }
 
-    fun deleteCourse(id: Long) {
+    /** [recordForSync] = false：只从本机移除（按远端删除标记删的），不再推删除标记。 */
+    fun deleteCourse(id: Long, recordForSync: Boolean = true) {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            if (recordForSync) recordDeletion(db, "course", id)
             db.update("sessions", ContentValues().apply { putNull("course_id") }, "course_id=?", arrayOf(id.toString()))
             db.update("materials", ContentValues().apply { putNull("course_id") }, "course_id=?", arrayOf(id.toString()))
             db.update("material_chunks", ContentValues().apply { putNull("course_id") }, "course_id=?", arrayOf(id.toString()))
@@ -315,6 +331,7 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         val durationS = if (source == "file" && lastSeg > 0.0) lastSeg else max(wallS, lastSeg)
         writableDatabase.update("sessions", ContentValues().apply {
             put("ended_at", now)
+            put("updated_at", now)
             put("duration_s", durationS)
             if (summary.isNotBlank()) put("summary", summary.trim())
             put("status", status)
@@ -333,10 +350,12 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         }
     }
 
+    /** [source] = "sync" 是同步拉下来的改动：不更新 updated_at，免得又被当成本机改动推回去。 */
     fun updateSessionTitle(id: Long, title: String, source: String = "user") {
         writableDatabase.update("sessions", ContentValues().apply {
             put("title", title.trim())
             put("title_source", source)
+            if (source != "sync") put("updated_at", System.currentTimeMillis())
         }, "id=?", arrayOf(id.toString()))
     }
 
@@ -348,20 +367,34 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
             ContentValues().apply {
                 put("title", title.trim())
                 put("title_source", "auto")
+                put("updated_at", System.currentTimeMillis())
             },
             "id=? AND (title_source IS NULL OR title_source != 'user')",
             arrayOf(id.toString()),
         ) > 0
     }
 
-    fun updateSessionSummary(id: Long, summary: String) {
-        writableDatabase.update("sessions", ContentValues().apply { put("summary", summary.trim()) }, "id=?", arrayOf(id.toString()))
+    /** [touch] = false 给同步用：拉下来的摘要不算本机改动。 */
+    fun updateSessionSummary(id: Long, summary: String, touch: Boolean = true) {
+        writableDatabase.update("sessions", ContentValues().apply {
+            put("summary", summary.trim())
+            if (touch) put("updated_at", System.currentTimeMillis())
+        }, "id=?", arrayOf(id.toString()))
     }
 
     fun setSessionCourse(id: Long, courseId: Long?) {
         writableDatabase.update("sessions", ContentValues().apply {
             if (courseId != null) put("course_id", courseId) else putNull("course_id")
+            put("updated_at", System.currentTimeMillis())
         }, "id=?", arrayOf(id.toString()))
+    }
+
+    /** 课后改了某句（补译、校对）：这节课要重新同步。同传进行中的不算（结束时 endSession 会更新）。 */
+    private fun touchSessionOfSegment(segmentId: Long) {
+        writableDatabase.execSQL(
+            "UPDATE sessions SET updated_at=? WHERE status!='running' AND id=(SELECT session_id FROM segments WHERE id=?)",
+            arrayOf<Any>(System.currentTimeMillis(), segmentId),
+        )
     }
 
     fun listSessions(courseId: Long? = null, query: String = "", limit: Int = 500): List<Session> {
@@ -425,9 +458,16 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         c.getString(c.getColumnIndexOrThrow("title")) ?: "",
         c.getString(c.getColumnIndexOrThrow("summary")) ?: "",
         c.getString(c.getColumnIndexOrThrow("status")) ?: "finished",
+        c.getColumnIndex("updated_at").let { if (it < 0 || c.isNull(it)) 0L else c.getLong(it) },
     )
 
-    fun deleteSession(id: Long): List<String> {
+    /**
+     * [recordForSync] = false：只从本机移除，不推删除标记（按远端删除标记删的、按存储策略清理的旧课次），
+     * 别的设备上的那份不动。
+     */
+    fun deleteSession(id: Long, recordForSync: Boolean = true): List<String> {
+        val startedAt = query("SELECT started_at FROM sessions WHERE id=?", arrayOf(id.toString())) { it.getLong(0) }
+            .firstOrNull() ?: 0L
         val audioPaths = query("SELECT audio_path FROM segments WHERE session_id=? AND audio_path IS NOT NULL", arrayOf(id.toString())) {
             it.getString(0)
         }.filterNotNull()
@@ -440,7 +480,9 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
             db.delete("summaries", "session_id=?", arrayOf(id.toString()))
             db.delete("bookmarks", "session_id=?", arrayOf(id.toString()))
             db.delete("quizzes", "session_id=?", arrayOf(id.toString()))
-            db.delete("sessions", "id=?", arrayOf(id.toString()))
+            if (db.delete("sessions", "id=?", arrayOf(id.toString())) > 0 && recordForSync) {
+                recordDeletion(db, "session", id, startedAt)
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -473,12 +515,15 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         return id
     }
 
-    fun updateSegmentTranslation(id: Long, text: String) {
+    /** [touch] = false 给同步用（拉下来的译文不算本机改动）。 */
+    fun updateSegmentTranslation(id: Long, text: String, touch: Boolean = true) {
         writableDatabase.update("segments", ContentValues().apply { put("tgt_text", text) }, "id=?", arrayOf(id.toString()))
+        if (touch) touchSessionOfSegment(id)
     }
 
     fun updateSegmentSource(id: Long, text: String) {
         writableDatabase.update("segments", ContentValues().apply { put("src_text", text) }, "id=?", arrayOf(id.toString()))
+        touchSessionOfSegment(id)
     }
 
     fun updateSegmentAudioPath(id: Long, audioPath: String) {
@@ -828,8 +873,41 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         )
     }
 
-    fun deleteGlossary(id: Long) {
-        writableDatabase.delete("glossary", "id=?", arrayOf(id.toString()))
+    fun deleteGlossary(id: Long, recordForSync: Boolean = true) {
+        // 删除标记要带上所属课程（同步协议里术语条目的 course_id 是必填的）。
+        val courseId = query("SELECT course_id FROM glossary WHERE id=?", arrayOf(id.toString())) {
+            if (it.isNull(0)) 0L else it.getLong(0)
+        }.firstOrNull() ?: 0L
+        if (writableDatabase.delete("glossary", "id=?", arrayOf(id.toString())) > 0 && recordForSync) {
+            recordDeletion(writableDatabase, "glossary", id, parentId = courseId)
+        }
+    }
+
+    // --------------------------------------------------------------- sync deletions
+
+    private fun recordDeletion(db: SQLiteDatabase, kind: String, localId: Long, startedAt: Long = 0L, parentId: Long = 0L) {
+        db.insertWithOnConflict("sync_deletions", null, ContentValues().apply {
+            put("kind", kind)
+            put("local_id", localId)
+            put("started_at", startedAt)
+            put("parent_id", parentId)
+            put("deleted_at", System.currentTimeMillis())
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** 本机删掉、还没把删除标记推出去的记录。 */
+    fun listDeletions(): List<SyncDeletion> = query(
+        "SELECT kind, local_id, started_at, parent_id, deleted_at FROM sync_deletions ORDER BY deleted_at", null
+    ) { SyncDeletion(it.getString(0), it.getLong(1), it.getLong(2), it.getLong(3), it.getLong(4)) }
+
+    /** 推送成功后清掉 [upTo] 之前（含）记下的删除。 */
+    fun forgetDeletions(upTo: Long) {
+        writableDatabase.delete("sync_deletions", "deleted_at<=?", arrayOf(upTo.toString()))
+    }
+
+    /** 这条是按远端的删除标记删的：不用再推回去。 */
+    fun forgetDeletion(kind: String, localId: Long) {
+        writableDatabase.delete("sync_deletions", "kind=? AND local_id=?", arrayOf(kind, localId.toString()))
     }
 
     fun glossaryPrompt(courseId: Long?, limit: Int = 30, maxChars: Int = 480): String {
@@ -891,6 +969,8 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
                 put("created_at", System.currentTimeMillis())
             })
             if (id < 0) throw android.database.SQLException("quizzes insert failed")
+            // 复习题跟着课次一起同步：存了新题，这节课要重新推送。
+            db.update("sessions", ContentValues().apply { put("updated_at", System.currentTimeMillis()) }, "id=?", arrayOf(sessionId.toString()))
             db.setTransactionSuccessful()
             return id
         } finally {
@@ -990,6 +1070,8 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
                 "title_source" to "TEXT DEFAULT ''",
                 "summary" to "TEXT DEFAULT ''",
                 "status" to "TEXT DEFAULT 'finished'",
+                // 课后改标题、摘要、补译、改课程时更新，同步按它判断要不要重新推送（老数据是 0，按结束时间算）。
+                "updated_at" to "INTEGER DEFAULT 0",
             ),
             "segments" to mapOf(
                 "session_id" to "INTEGER NOT NULL DEFAULT 0",

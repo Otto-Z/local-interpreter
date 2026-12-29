@@ -56,7 +56,8 @@ class XAsrPackageTest {
             "pkg/tokens.txt" to tok,
         )
         val out = File(tmp.root, "xasr")
-        File(out, "stale.onnx").apply { parentFile.mkdirs(); writeText("old") }
+        out.mkdirs()
+        File(out, "stale.onnx").writeText("old")
         var last = 0L
         XAsrPackage.extract(ByteArrayInputStream(archive), out, specs) { last = it }
         assertEquals(setOf("encoder.int8.onnx", "tokens.txt"), out.list()!!.toSet())

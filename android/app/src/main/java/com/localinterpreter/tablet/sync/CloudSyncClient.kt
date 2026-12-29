@@ -28,12 +28,17 @@ data class CloudSyncResult(
  * 与 Google Cloud Run 同步服务（`cloud/`）及 Rust Core（`core-sync`）完全协议兼容的双向增量同步客户端。
  * - 互斥锁防止手动同步与下课自动同步并发重入；
  * - 区分本机创建与远端拉取的记录，杜绝回环覆盖 Mac 端结构化知识点与 iPhone 笔记；
- * - 记录增量推送水位，避免每次全量重传历史课次。
+ * - 记录增量推送水位，避免每次全量重传历史课次；课后改过的课次（sessions.updated_at）会重新推送；
+ * - 本机删掉的课次/课程/术语推删除标记，别的设备删掉的也在本机删掉（见 [applyRemoteDelete]）。
  */
 class CloudSyncClient(
     context: Context,
     private val db: Database,
     private val settings: Settings,
+    /** 按远端的删除标记删本机课次：连录音文件一起删（App 里传 Repository.deleteSession）。 */
+    private val removeSession: (Long) -> Unit = { db.deleteSession(it) },
+    /** 按远端的删除标记删本机课程：连导入的资料文件一起删（App 里传 Repository.deleteCourse）。 */
+    private val removeCourse: (Long) -> Unit = { db.deleteCourse(it) },
 ) {
     private val prefs = context.getSharedPreferences("cloud_sync_state", Context.MODE_PRIVATE)
     private val idMapPrefs = context.getSharedPreferences("cloud_sync_id_map", Context.MODE_PRIVATE)
@@ -64,6 +69,7 @@ class CloudSyncClient(
                 val lastPushedAt = prefs.getLong("last_pushed_at", 0L)
                 val lastGlossaryId = prefs.getLong("last_pushed_glossary_id", 0L)
                 val (payload, maxLocalTs, maxGlossaryId) = buildLocalChangeSet(lastPushedAt, lastGlossaryId)
+                val deletionsUpTo = addDeletionMarks(payload)
                 val pushedItems = countItems(payload)
                 var latestCursor = prefs.getLong("last_pulled_cursor", 0L)
 
@@ -84,6 +90,8 @@ class CloudSyncClient(
                         .putLong("last_pushed_glossary_id", maxOf(maxGlossaryId, lastGlossaryId))
                         .apply()
                 }
+                // 删除标记推出去了（或者那些记录从没同步过、不用推）：清掉。
+                if (deletionsUpTo > 0L) db.forgetDeletions(deletionsUpTo)
 
                 // 2. Pull remote changes since last server_cursor
                 val since = prefs.getLong("last_pulled_cursor", 0L)
@@ -177,7 +185,8 @@ class CloudSyncClient(
         for (s in sessions) {
             // 跳过录制中的会话，以及从远端拉取的会话（避免覆盖 Mac 端结构化知识点）
             if (s.status == "running" || isRemoteOrigin("session", s.id)) continue
-            val updatedAt = s.endedAt ?: s.startedAt
+            // 课后改标题、摘要、补译、出复习题都会更新 updatedAt；老数据是 0，按结束时间算。
+            val updatedAt = maxOf(s.updatedAt, s.endedAt ?: s.startedAt)
             val sid = localToUuid("session", s.id)
             val cid = s.courseId?.let { localToUuid("course", it) }
 
@@ -292,7 +301,11 @@ class CloudSyncClient(
         val courses = cs.optJSONArray("courses") ?: JSONArray()
         for (i in 0 until courses.length()) {
             val o = courses.optJSONObject(i) ?: continue
-            if (!o.isNull("deleted_at") || o.optString("device_id") == deviceId) continue
+            if (o.optString("device_id") == deviceId) continue
+            if (!o.isNull("deleted_at")) {
+                if (applyRemoteDelete("course", o)) applied++
+                continue
+            }
             val uuid = o.optString("id")
             val name = o.optString("name").trim()
             if (uuid.isBlank() || name.isBlank()) continue
@@ -313,7 +326,11 @@ class CloudSyncClient(
         val sessions = cs.optJSONArray("sessions") ?: JSONArray()
         for (i in 0 until sessions.length()) {
             val o = sessions.optJSONObject(i) ?: continue
-            if (!o.isNull("deleted_at") || o.optString("device_id") == deviceId) continue
+            if (o.optString("device_id") == deviceId) continue
+            if (!o.isNull("deleted_at")) {
+                if (applyRemoteDelete("session", o)) applied++
+                continue
+            }
             val uuid = o.optString("id")
             if (uuid.isBlank()) continue
             val existingLocal = uuidToLocal("session", uuid)
@@ -321,7 +338,7 @@ class CloudSyncClient(
             val summary = buildMergedSummary(o)
             if (existingLocal != null && db.getSession(existingLocal) != null) {
                 if (title.isNotBlank()) db.updateSessionTitle(existingLocal, title, "sync")
-                if (summary.isNotBlank()) db.updateSessionSummary(existingLocal, summary)
+                if (summary.isNotBlank()) db.updateSessionSummary(existingLocal, summary, touch = false)
             } else {
                 val courseUuid = o.optString("course_id", "")
                 val localCourseId = courseUuid.takeIf { it.isNotBlank() }?.let { uuidToLocal("course", it) }
@@ -348,7 +365,7 @@ class CloudSyncClient(
             val existingLocal = uuidToLocal("segment", uuid)
             if (existingLocal != null && db.getSegment(existingLocal) != null) {
                 val tgt = o.optString("tgt_text")
-                if (tgt.isNotBlank()) db.updateSegmentTranslation(existingLocal, tgt)
+                if (tgt.isNotBlank()) db.updateSegmentTranslation(existingLocal, tgt, touch = false)
             } else {
                 val localSegId = db.addSegment(
                     sessionId = localSid,
@@ -360,7 +377,7 @@ class CloudSyncClient(
                     lowConfidence = o.optBoolean("low_conf", false),
                 )
                 val tgt = o.optString("tgt_text")
-                if (tgt.isNotBlank()) db.updateSegmentTranslation(localSegId, tgt)
+                if (tgt.isNotBlank()) db.updateSegmentTranslation(localSegId, tgt, touch = false)
                 bindUuid("segment", localSegId, uuid, remote = true)
             }
             applied++
@@ -371,7 +388,11 @@ class CloudSyncClient(
         val glossaryTermsByCourse = HashMap<Long, MutableSet<String>>()
         for (i in 0 until glossary.length()) {
             val o = glossary.optJSONObject(i) ?: continue
-            if (!o.isNull("deleted_at") || o.optString("device_id") == deviceId) continue
+            if (o.optString("device_id") == deviceId) continue
+            if (!o.isNull("deleted_at")) {
+                if (applyRemoteDelete("glossary", o)) applied++
+                continue
+            }
             val localCid = uuidToLocal("course", o.optString("course_id")) ?: continue
             val term = o.optString("term").trim()
             val trans = o.optString("translation").trim()
@@ -402,6 +423,85 @@ class CloudSyncClient(
         }
 
         return applied
+    }
+
+    /**
+     * 把本机删掉的记录的删除标记加进这次推送。只推本机建的、同步过的（有 UUID 对应）；别的设备建的在本机删掉
+     * 只算「从这台平板上移除」，不替用户把别的设备上的也删了。返回考虑过的最晚删除时间（推送成功后清到这里），没有返回 0。
+     */
+    private fun addDeletionMarks(payload: JSONObject): Long {
+        val deletions = db.listDeletions()
+        if (deletions.isEmpty()) return 0L
+        for (d in deletions) {
+            val uuid = idMapPrefs.getString("l2u:${d.kind}:${d.localId}", null)?.takeIf { it.isNotBlank() } ?: continue
+            if (isRemoteOrigin(d.kind, d.localId)) {
+                unbindUuid(d.kind, d.localId, uuid)
+                continue
+            }
+            val base = JSONObject()
+                .put("id", uuid)
+                .put("created_at", if (d.startedAt > 0) d.startedAt else d.deletedAt)
+                .put("updated_at", d.deletedAt)
+                .put("deleted_at", d.deletedAt)
+                .put("device_id", deviceId)
+            when (d.kind) {
+                "session" -> payload.getJSONArray("sessions").put(
+                    base.put("course_id", JSONObject.NULL)
+                        .put("started_at", if (d.startedAt > 0) d.startedAt else d.deletedAt)
+                        .put("status", "finished")
+                )
+                "course" -> payload.getJSONArray("courses").put(base.put("name", ""))
+                "glossary" -> {
+                    val courseUuid = d.parentId.takeIf { it > 0 }
+                        ?.let { idMapPrefs.getString("l2u:course:$it", null) }
+                        ?.takeIf { it.isNotBlank() }
+                        ?: continue
+                    payload.getJSONArray("glossary").put(base.put("course_id", courseUuid).put("term", ""))
+                }
+                else -> continue
+            }
+            AppLog.d("CloudSync", "推送删除标记 ${d.kind} local=${d.localId}")
+        }
+        return deletions.maxOf { it.deletedAt }
+    }
+
+    /**
+     * 别的设备推来的删除标记：本机有对应的记录就删掉，返回删了没有。同传进行中的课次不删；本机建的记录在对方删除之后
+     * 本机又改过的也不删（以后推送会把本机的版本带回去，和 Rust 核心按更新时间取后写的一致）。
+     */
+    private fun applyRemoteDelete(kind: String, o: JSONObject): Boolean {
+        val uuid = o.optString("id")
+        val local = uuidToLocal(kind, uuid) ?: return false
+        val deletedAt = o.optLong("deleted_at", 0L)
+        val mine = !isRemoteOrigin(kind, local)
+        val removed = runCatching {
+            when (kind) {
+                "session" -> {
+                    val s = db.getSession(local) ?: return@runCatching false
+                    if (s.status == "running") return@runCatching false
+                    if (mine && maxOf(s.updatedAt, s.endedAt ?: s.startedAt) > deletedAt) return@runCatching false
+                    removeSession(local)
+                    true
+                }
+                "course" -> {
+                    val c = db.getCourse(local) ?: return@runCatching false
+                    if (mine && c.updatedAt > deletedAt) return@runCatching false
+                    removeCourse(local)
+                    true
+                }
+                "glossary" -> {
+                    db.deleteGlossary(local)
+                    true
+                }
+                else -> false
+            }
+        }.onFailure { AppLog.e("CloudSync", "按远端删除标记删除失败 $kind local=$local", it) }.getOrDefault(false)
+        if (removed) {
+            db.forgetDeletion(kind, local)
+            unbindUuid(kind, local, uuid)
+            AppLog.d("CloudSync", "按远端删除标记删除 $kind local=$local")
+        }
+        return removed
     }
 
     private fun buildMergedSummary(sessionObj: JSONObject): String {
@@ -485,6 +585,14 @@ class CloudSyncClient(
             .putString("l2u:$kind:$localId", uuid)
             .putLong("u2l:$kind:$uuid", localId)
             .putBoolean("remote:$kind:$localId", remote)
+            .apply()
+    }
+
+    private fun unbindUuid(kind: String, localId: Long, uuid: String) {
+        idMapPrefs.edit()
+            .remove("l2u:$kind:$localId")
+            .remove("u2l:$kind:$uuid")
+            .remove("remote:$kind:$localId")
             .apply()
     }
 

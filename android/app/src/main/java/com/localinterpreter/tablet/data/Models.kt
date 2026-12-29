@@ -21,7 +21,15 @@ data class Session(
     val title: String,
     val summary: String,
     val status: String,
+    /** 课后最后一次改动的时间；老数据是 0（同步时按结束时间算）。 */
+    val updatedAt: Long = 0L,
 )
+
+/**
+ * 本机删掉、等着把删除标记同步出去的一条记录（kind = session / course / glossary）。
+ * [startedAt] 是课次的开始时间，[parentId] 是术语所属的课程（同步协议里这两项必填），别的种类是 0。
+ */
+data class SyncDeletion(val kind: String, val localId: Long, val startedAt: Long, val parentId: Long, val deletedAt: Long)
 
 data class Segment(
     val id: Long,

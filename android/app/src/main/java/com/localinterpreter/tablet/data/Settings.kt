@@ -82,6 +82,10 @@ data class SettingsData(
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    /** API Key 和同步令牌加密存放（见 [SecretBox]）；要在 [load] 之前建好。 */
+    private val secrets = SecretBox(KeystoreCipher()) { msg, t ->
+        com.localinterpreter.tablet.util.AppLog.e("Settings", msg, t)
+    }
     private val _state = MutableStateFlow(load())
     val state: StateFlow<SettingsData> = _state.asStateFlow()
 
@@ -123,14 +127,14 @@ class Settings(context: Context) {
                 .takeIf { it == "q4" || it == "q2" } ?: "q4",
             apiBaseUrl = prefs.getString("apiBaseUrl", d.apiBaseUrl) ?: d.apiBaseUrl,
             apiModel = prefs.getString("apiModel", d.apiModel) ?: d.apiModel,
-            apiKey = prefs.getString("apiKey", d.apiKey) ?: d.apiKey,
+            apiKey = secret("apiKey"),
             analysisMode = (prefs.getString("analysisMode", d.analysisMode) ?: d.analysisMode)
                 .takeIf { it == SettingsData.MODE_BUILTIN || it == SettingsData.MODE_API } ?: SettingsData.MODE_BUILTIN,
             assistantVariant = (prefs.getString("assistantVariant", d.assistantVariant) ?: d.assistantVariant)
                 .takeIf { it == "4b" || it == "1.5b" } ?: "4b",
             analysisBaseUrl = prefs.getString("analysisBaseUrl", d.analysisBaseUrl) ?: d.analysisBaseUrl,
             analysisModel = prefs.getString("analysisModel", d.analysisModel) ?: d.analysisModel,
-            analysisKey = prefs.getString("analysisKey", d.analysisKey) ?: d.analysisKey,
+            analysisKey = secret("analysisKey"),
             targetLang = (prefs.getString("targetLang", d.targetLang) ?: d.targetLang)
                 .takeIf { it in setOf("auto","zh","en","ja","ko","fr","de","es","ru","it","pt","ar","th","vi") } ?: "auto",
             sourceLang = (prefs.getString("sourceLang", d.sourceLang) ?: d.sourceLang)
@@ -166,7 +170,7 @@ class Settings(context: Context) {
             liveShowSource = prefs.getBoolean("liveShowSource", d.liveShowSource),
             latencyProbe = prefs.getBoolean("latencyProbe", d.latencyProbe),
             cloudSyncUrl = prefs.getString("cloudSyncUrl", d.cloudSyncUrl) ?: d.cloudSyncUrl,
-            cloudSyncToken = prefs.getString("cloudSyncToken", d.cloudSyncToken) ?: d.cloudSyncToken,
+            cloudSyncToken = secret("cloudSyncToken"),
             cloudAutoSync = prefs.getBoolean("cloudAutoSync", d.cloudAutoSync),
             overlayLayout = (prefs.getString("overlayLayout", d.overlayLayout) ?: d.overlayLayout)
                 .takeIf { it == SettingsData.OVERLAY_LAYOUT_SPLIT || it == SettingsData.OVERLAY_LAYOUT_STACK }
@@ -179,6 +183,18 @@ class Settings(context: Context) {
         )
     }
 
+    /** 读一项密钥：旧版存的明文照常用，顺手换成密文存回去；解不开当成空值。 */
+    private fun secret(key: String): String {
+        val stored = prefs.getString(key, "") ?: ""
+        if (stored.isEmpty()) return ""
+        val plain = secrets.open(key, stored) ?: return ""
+        if (!secrets.isSealed(stored)) {
+            val sealed = secrets.seal(key, plain)
+            if (sealed != stored) prefs.edit().putString(key, sealed).apply()
+        }
+        return plain
+    }
+
     @Synchronized
     private fun edit(block: (SettingsData) -> SettingsData) {
         val next = block(_state.value)
@@ -188,12 +204,12 @@ class Settings(context: Context) {
             .putString("modelVariant", next.modelVariant)
             .putString("apiBaseUrl", next.apiBaseUrl)
             .putString("apiModel", next.apiModel)
-            .putString("apiKey", next.apiKey)
+            .putString("apiKey", secrets.seal("apiKey", next.apiKey))
             .putString("analysisMode", next.analysisMode)
             .putString("assistantVariant", next.assistantVariant)
             .putString("analysisBaseUrl", next.analysisBaseUrl)
             .putString("analysisModel", next.analysisModel)
-            .putString("analysisKey", next.analysisKey)
+            .putString("analysisKey", secrets.seal("analysisKey", next.analysisKey))
             .putString("targetLang", next.targetLang)
             .putString("sourceLang", next.sourceLang)
             .putInt("pauseMs", next.pauseMs)
@@ -222,7 +238,7 @@ class Settings(context: Context) {
             .putBoolean("liveShowSource", next.liveShowSource)
             .putBoolean("latencyProbe", next.latencyProbe)
             .putString("cloudSyncUrl", next.cloudSyncUrl)
-            .putString("cloudSyncToken", next.cloudSyncToken)
+            .putString("cloudSyncToken", secrets.seal("cloudSyncToken", next.cloudSyncToken))
             .putBoolean("cloudAutoSync", next.cloudAutoSync)
             .putString("overlayLayout", next.overlayLayout)
             .putFloat("overlaySplitRatio", next.overlaySplitRatio.coerceIn(0.30f, 0.70f))

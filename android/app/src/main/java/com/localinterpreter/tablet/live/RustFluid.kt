@@ -68,6 +68,8 @@ interface RustFluidEngine {
     /** 加载模型（几秒，别在主线程调）；配置没变就沿用。返回 llama.cpp 用的计算设备。 */
     fun load(config: RustFluidConfig): String
     fun start(options: RustFluidOptions, events: RustFluidEvents): RustFluidSession
+    /** 释放已加载的模型（关掉流体模式时；不在同传时才调用）。下次 [load] 重新加载。 */
+    fun unload()
 }
 
 object RustFluid {

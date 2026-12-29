@@ -120,7 +120,7 @@ class MainActivity : ComponentActivity() {
             applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         ) {
             val on = intent.getBooleanExtra("li_fluid", false)
-            (application as App).live.fluidDebug.value = on
+            (application as App).live.fluidMode.value = on
             com.localinterpreter.tablet.util.AppLog.d("Fluid", "调试开关 流体模式=$on")
         }
         // 仅可调试安装包：--ez li_fluid_tune false 关掉第二版改进，回到第一版行为做对比（默认开）。

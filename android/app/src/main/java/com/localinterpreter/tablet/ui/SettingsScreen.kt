@@ -891,6 +891,32 @@ fun SettingsScreen(
                                     }
                                     item {
                                         val modelActionsEnabled = !liveBusy && !selfTestBusy && !evalBusy
+                                        val fluidOn by app.live.fluidMode.collectAsStateWithLifecycle()
+                                        // progress / storageVersion 变了（下载完成、删除）就重新看一次模型在不在。
+                                        val streamingReady = remember(progress, storageVersion) { app.models.streamingAsrReady() }
+                                        val builtin = settings.llmMode == SettingsData.MODE_BUILTIN
+                                        SectionCard(
+                                            title = "流体模式（实验）",
+                                            subtitle = "边说边出原文，每多出约 3 个词就更新一次译文，一句说完再整句重译替换",
+                                            icon = Icons.Default.GraphicEq,
+                                        ) {
+                                            ModelRow(ModelKind.STREAMING_ASR, app, progress[ModelKind.STREAMING_ASR.id], settings, modelActionsEnabled, onDelete = { confirmDelete = it })
+                                            Spacer(Modifier.height(8.dp))
+                                            SwitchRow(
+                                                title = "开启流体模式",
+                                                subtitle = when {
+                                                    !streamingReady -> "先下载上面的流式识别模型"
+                                                    !builtin -> "只支持内置翻译模型，现在用的是 API 翻译，开了也不生效"
+                                                    else -> "下一场同传生效（音频文件转写不受影响）。更费电、更容易发热降频；译文会比说话晚 1–2 秒，句末会整句替换"
+                                                },
+                                                checked = fluidOn && streamingReady,
+                                                enabled = streamingReady && !liveBusy,
+                                                onChange = { v -> app.live.fluidMode.value = v },
+                                            )
+                                        }
+                                    }
+                                    item {
+                                        val modelActionsEnabled = !liveBusy && !selfTestBusy && !evalBusy
                                         SectionCard(
                                             title = "可选助教模型",
                                             subtitle = "用于实时课堂总结、自动问答、课前预习与复习出题",
@@ -1344,16 +1370,9 @@ fun SettingsScreen(
                                                 checked = settings.latencyProbe,
                                                 onChange = { v -> app.settings.update { it.copy(latencyProbe = v) } },
                                             )
-                                            // 仅可调试安装包：流体模式原型入口（默认开，记住上次的选择）。
+                                            // 仅可调试安装包：流体模式（开关在「模型」页）走不走 Rust 核心，用来和 App 自己的流程对比。
                                             if (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
-                                                val fluidOn by app.live.fluidDebug.collectAsStateWithLifecycle()
-                                                SwitchRow(
-                                                    title = "流体模式（调试原型）",
-                                                    subtitle = "边听边出原文、每约 3 个词更新译文，句末整句重译替换；下一场同传生效。" +
-                                                        "需要先把流式识别模型放进 Android/data/…/files/fluid/xasr",
-                                                    checked = fluidOn,
-                                                    onChange = { v -> app.live.fluidDebug.value = v },
-                                                )
+                                                val fluidOn by app.live.fluidMode.collectAsStateWithLifecycle()
                                                 if (fluidOn) {
                                                     val rustOn by app.live.fluidRust.collectAsStateWithLifecycle()
                                                     SwitchRow(
@@ -1605,6 +1624,7 @@ fun SettingsScreen(
                                     ModelKind.TRANSLATOR, ModelKind.TRANSLATOR_LITE -> app.llm.unloadTranslator()
                                     ModelKind.ASSISTANT, ModelKind.ASSISTANT_LITE -> app.llm.unloadAssistant()
                                     ModelKind.SENSEVOICE -> app.live.releaseAsrCache()
+                                    ModelKind.STREAMING_ASR -> app.live.releaseFluidModel()
                                 }
                             }
                             app.models.delete(kind)
@@ -1805,6 +1825,7 @@ private fun ModelRow(
                                     ModelKind.TRANSLATOR, ModelKind.TRANSLATOR_LITE -> app.llm.unloadTranslator()
                                     ModelKind.ASSISTANT, ModelKind.ASSISTANT_LITE -> app.llm.unloadAssistant()
                                     ModelKind.SENSEVOICE -> app.live.releaseAsrCache()
+                                    ModelKind.STREAMING_ASR -> app.live.releaseFluidModel()
                                 }
                             }
                             app.models.delete(kind)

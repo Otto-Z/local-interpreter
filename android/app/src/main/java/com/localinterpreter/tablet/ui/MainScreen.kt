@@ -1702,6 +1702,10 @@ private fun LiveBottomBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    // 这场真的走了流体模式（开关开着但模型不全时会按原流程，这里就不显示）。
+                    if (live.running && live.fluid) {
+                        Pill("流体模式", c.accent)
+                    }
                     if (live.pendingQueue > 1) {
                         Pill("队列 ${live.pendingQueue}", c.warn)
                     }
@@ -1788,7 +1792,7 @@ private fun LiveBottomBar(
                         }
                     }
                     ConfigStrip()
-                    if (live.pendingQueue > 1 || live.lastAsrMs > 0 || live.lastLatencyMs > 0 || missingCount > 0 || ((!live.running || live.stopping) && live.status.isNotBlank() && live.status != "就绪")) {
+                    if ((live.running && live.fluid) || live.pendingQueue > 1 || live.lastAsrMs > 0 || live.lastLatencyMs > 0 || missingCount > 0 || ((!live.running || live.stopping) && live.status.isNotBlank() && live.status != "就绪")) {
                         TelemetryStrip()
                     }
                 }

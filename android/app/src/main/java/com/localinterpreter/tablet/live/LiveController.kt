@@ -291,6 +291,8 @@ class LiveController(private val app: App) {
      */
     val fluidRust = MutableStateFlow(true)
     private val rustLoadLock = Any()
+    /** Rust 核心的模型加载过（关开关时才需要释放；没加载过就不碰 Rust 核心）。只在 [rustLoadLock] 里读写。 */
+    private var rustLoaded = false
     /** 本场流体模式的流式识别；null = 没开。 */
     @Volatile private var fluid: FluidSession? = null
     /** 流式识别模型：打开开关时就在后台加载（约 4 秒），跨场次复用；关掉开关且不在同传时释放。 */
@@ -3378,6 +3380,7 @@ class LiveController(private val app: App) {
         val started = SystemClock.elapsedRealtime()
         try {
             val backend = engine.load(config)
+            rustLoaded = true
             AppLog.d(
                 "RustFluid",
                 "Rust 核心模型就绪 用时=${SystemClock.elapsedRealtime() - started}ms 翻译模型=$variant " +
@@ -3394,8 +3397,10 @@ class LiveController(private val app: App) {
     private fun releaseRustEngine() {
         synchronized(rustLoadLock) {
             val st = _state.value
-            if (st.running || st.starting || st.stopping) return
+            if (!rustLoaded || st.running || st.starting || st.stopping) return
             RustFluid.engine?.unload()
+            rustLoaded = false
+            AppLog.d("RustFluid", "流体模式关了，释放 Rust 核心的模型")
         }
     }
 

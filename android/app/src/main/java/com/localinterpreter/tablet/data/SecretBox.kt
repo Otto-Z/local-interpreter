@@ -16,6 +16,8 @@ interface SecretCipher {
  * 功能不受影响（和以前一样），原因交给 [onError] 写日志。
  *
  * 设置每改一项都会整体保存一次，所以 [seal] 按字段缓存：明文没变就沿用上次的密文，不重复调用密钥库。
+ * 设置读写用 [read] / [write]：解不开的密文原样留着（密钥库可能只是一时出错），用户没填新值之前保存设置不会把它
+ * 覆盖成空，下次启动再试着解。
  * 纯 JVM 逻辑，单元测试见 SecretBoxTest。
  */
 class SecretBox(
@@ -23,6 +25,29 @@ class SecretBox(
     private val onError: (String, Throwable) -> Unit = { _, _ -> },
 ) {
     private val cache = HashMap<String, Pair<String, String>>()
+    /** 解不开的字段 → 存着的密文。 */
+    private val unreadable = HashMap<String, String>()
+
+    /** 读设置里存的值：返回明文，解不开返回空字符串（密文记下来，[write] 时原样写回）。 */
+    @Synchronized
+    fun read(field: String, stored: String): String {
+        if (stored.isEmpty()) return ""
+        val plain = open(field, stored)
+        if (plain == null) {
+            unreadable[field] = stored
+            return ""
+        }
+        unreadable.remove(field)
+        return plain
+    }
+
+    /** 要存进设置的值：一般是 [seal] 的结果；这一项解不开、用户也没填新值时，原样返回那份密文。 */
+    @Synchronized
+    fun write(field: String, plain: String): String {
+        if (plain.isEmpty()) unreadable[field]?.let { return it }
+        unreadable.remove(field)
+        return seal(field, plain)
+    }
 
     @Synchronized
     fun seal(field: String, plain: String): String {

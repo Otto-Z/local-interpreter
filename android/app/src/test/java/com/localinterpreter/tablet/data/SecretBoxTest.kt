@@ -92,6 +92,35 @@ class SecretBoxTest {
     }
 
     @Test
+    fun unreadableValueIsKeptUntilUserEntersANewOne() {
+        val cipher = MemoryCipher()
+        val sealed = SecretBox(cipher).seal("cloudSyncToken", "token-1")
+        val goodKey = cipher.key
+        cipher.key = MemoryCipher.newKey() // 密钥库一时解不开
+        val box = SecretBox(cipher)
+        assertEquals("", box.read("cloudSyncToken", sealed))
+        // 用户改了别的设置，整体保存：解不开的密文原样写回，不能被覆盖成空。
+        assertEquals(sealed, box.write("cloudSyncToken", ""))
+        // 下次启动密钥库好了，还能读出来。
+        cipher.key = goodKey
+        assertEquals("token-1", SecretBox(cipher).read("cloudSyncToken", sealed))
+        // 用户填了新值：换成新值的密文。
+        val replaced = box.write("cloudSyncToken", "token-2")
+        assertNotEquals(sealed, replaced)
+        cipher.key = goodKey
+        assertEquals("token-2", SecretBox(cipher).read("cloudSyncToken", replaced))
+    }
+
+    @Test
+    fun readAndWriteKeepPlainEmptyAndMigrateLegacy() {
+        val box = SecretBox(MemoryCipher())
+        assertEquals("", box.read("apiKey", ""))
+        assertEquals("", box.write("apiKey", ""))
+        assertEquals("legacy", box.read("apiKey", "legacy"))
+        assertTrue(box.write("apiKey", "legacy").startsWith(SecretBox.PREFIX))
+    }
+
+    @Test
     fun encryptFailureFallsBackToPlaintext() {
         val cipher = MemoryCipher().apply { fail = true }
         var errors = 0

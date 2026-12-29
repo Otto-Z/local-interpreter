@@ -1589,7 +1589,7 @@ fun SettingsScreen(
     if (confirmCleanup) {
         ConfirmDialog(
             title = "清理课次",
-            message = "删除 ${settings.autoCleanupDays} 天前的课次及其录音、问答和笔记，无法恢复。",
+            message = "删除这台平板上 ${settings.autoCleanupDays} 天前的课次及其录音、问答和笔记，无法恢复。云端和其他设备上的不受影响。",
             confirmText = "删除",
             danger = true,
             onConfirm = {

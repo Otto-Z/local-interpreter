@@ -183,13 +183,12 @@ class Settings(context: Context) {
         )
     }
 
-    /** 读一项密钥：旧版存的明文照常用，顺手换成密文存回去；解不开当成空值。 */
+    /** 读一项密钥：旧版存的明文照常用，顺手换成密文存回去；解不开当成空值（密文留着，见 [SecretBox.write]）。 */
     private fun secret(key: String): String {
         val stored = prefs.getString(key, "") ?: ""
-        if (stored.isEmpty()) return ""
-        val plain = secrets.open(key, stored) ?: return ""
-        if (!secrets.isSealed(stored)) {
-            val sealed = secrets.seal(key, plain)
+        val plain = secrets.read(key, stored)
+        if (plain.isNotEmpty() && !secrets.isSealed(stored)) {
+            val sealed = secrets.write(key, plain)
             if (sealed != stored) prefs.edit().putString(key, sealed).apply()
         }
         return plain
@@ -204,12 +203,12 @@ class Settings(context: Context) {
             .putString("modelVariant", next.modelVariant)
             .putString("apiBaseUrl", next.apiBaseUrl)
             .putString("apiModel", next.apiModel)
-            .putString("apiKey", secrets.seal("apiKey", next.apiKey))
+            .putString("apiKey", secrets.write("apiKey", next.apiKey))
             .putString("analysisMode", next.analysisMode)
             .putString("assistantVariant", next.assistantVariant)
             .putString("analysisBaseUrl", next.analysisBaseUrl)
             .putString("analysisModel", next.analysisModel)
-            .putString("analysisKey", secrets.seal("analysisKey", next.analysisKey))
+            .putString("analysisKey", secrets.write("analysisKey", next.analysisKey))
             .putString("targetLang", next.targetLang)
             .putString("sourceLang", next.sourceLang)
             .putInt("pauseMs", next.pauseMs)
@@ -238,7 +237,7 @@ class Settings(context: Context) {
             .putBoolean("liveShowSource", next.liveShowSource)
             .putBoolean("latencyProbe", next.latencyProbe)
             .putString("cloudSyncUrl", next.cloudSyncUrl)
-            .putString("cloudSyncToken", secrets.seal("cloudSyncToken", next.cloudSyncToken))
+            .putString("cloudSyncToken", secrets.write("cloudSyncToken", next.cloudSyncToken))
             .putBoolean("cloudAutoSync", next.cloudAutoSync)
             .putString("overlayLayout", next.overlayLayout)
             .putFloat("overlaySplitRatio", next.overlaySplitRatio.coerceIn(0.30f, 0.70f))

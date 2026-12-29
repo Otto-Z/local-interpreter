@@ -36,9 +36,9 @@ class CloudSyncClient(
     private val db: Database,
     private val settings: Settings,
     /** 按远端的删除标记删本机课次：连录音文件一起删（App 里传 Repository.deleteSession）。 */
-    private val removeSession: (Long) -> Unit = { db.deleteSession(it) },
+    private val removeSession: (Long) -> Unit = { db.deleteSession(it, recordForSync = false) },
     /** 按远端的删除标记删本机课程：连导入的资料文件一起删（App 里传 Repository.deleteCourse）。 */
-    private val removeCourse: (Long) -> Unit = { db.deleteCourse(it) },
+    private val removeCourse: (Long) -> Unit = { db.deleteCourse(it, recordForSync = false) },
 ) {
     private val prefs = context.getSharedPreferences("cloud_sync_state", Context.MODE_PRIVATE)
     private val idMapPrefs = context.getSharedPreferences("cloud_sync_id_map", Context.MODE_PRIVATE)
@@ -490,7 +490,7 @@ class CloudSyncClient(
                     true
                 }
                 "glossary" -> {
-                    db.deleteGlossary(local)
+                    db.deleteGlossary(local, recordForSync = false)
                     true
                 }
                 else -> false

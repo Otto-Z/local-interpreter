@@ -253,11 +253,12 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         writableDatabase.update("courses", cv, "id=?", arrayOf(id.toString()))
     }
 
-    fun deleteCourse(id: Long) {
+    /** [recordForSync] = false：只从本机移除（按远端删除标记删的），不再推删除标记。 */
+    fun deleteCourse(id: Long, recordForSync: Boolean = true) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            recordDeletion(db, "course", id)
+            if (recordForSync) recordDeletion(db, "course", id)
             db.update("sessions", ContentValues().apply { putNull("course_id") }, "course_id=?", arrayOf(id.toString()))
             db.update("materials", ContentValues().apply { putNull("course_id") }, "course_id=?", arrayOf(id.toString()))
             db.update("material_chunks", ContentValues().apply { putNull("course_id") }, "course_id=?", arrayOf(id.toString()))
@@ -460,7 +461,11 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         c.getColumnIndex("updated_at").let { if (it < 0 || c.isNull(it)) 0L else c.getLong(it) },
     )
 
-    fun deleteSession(id: Long): List<String> {
+    /**
+     * [recordForSync] = false：只从本机移除，不推删除标记（按远端删除标记删的、按存储策略清理的旧课次），
+     * 别的设备上的那份不动。
+     */
+    fun deleteSession(id: Long, recordForSync: Boolean = true): List<String> {
         val startedAt = query("SELECT started_at FROM sessions WHERE id=?", arrayOf(id.toString())) { it.getLong(0) }
             .firstOrNull() ?: 0L
         val audioPaths = query("SELECT audio_path FROM segments WHERE session_id=? AND audio_path IS NOT NULL", arrayOf(id.toString())) {
@@ -475,7 +480,9 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
             db.delete("summaries", "session_id=?", arrayOf(id.toString()))
             db.delete("bookmarks", "session_id=?", arrayOf(id.toString()))
             db.delete("quizzes", "session_id=?", arrayOf(id.toString()))
-            if (db.delete("sessions", "id=?", arrayOf(id.toString())) > 0) recordDeletion(db, "session", id, startedAt)
+            if (db.delete("sessions", "id=?", arrayOf(id.toString())) > 0 && recordForSync) {
+                recordDeletion(db, "session", id, startedAt)
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -866,12 +873,12 @@ class Database(context: Context) : SQLiteOpenHelper(context, "history.db", null,
         )
     }
 
-    fun deleteGlossary(id: Long) {
+    fun deleteGlossary(id: Long, recordForSync: Boolean = true) {
         // 删除标记要带上所属课程（同步协议里术语条目的 course_id 是必填的）。
         val courseId = query("SELECT course_id FROM glossary WHERE id=?", arrayOf(id.toString())) {
             if (it.isNull(0)) 0L else it.getLong(0)
         }.firstOrNull() ?: 0L
-        if (writableDatabase.delete("glossary", "id=?", arrayOf(id.toString())) > 0) {
+        if (writableDatabase.delete("glossary", "id=?", arrayOf(id.toString())) > 0 && recordForSync) {
             recordDeletion(writableDatabase, "glossary", id, parentId = courseId)
         }
     }

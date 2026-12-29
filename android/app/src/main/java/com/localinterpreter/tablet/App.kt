@@ -63,8 +63,8 @@ class App : Application() {
         llm = LlmService(this)
         cloudSync = CloudSyncClient(
             this, db, settings,
-            removeSession = { repo.deleteSession(it) },
-            removeCourse = { repo.deleteCourse(it) },
+            removeSession = { repo.deleteSession(it, propagate = false) },
+            removeCourse = { repo.deleteCourse(it, propagate = false) },
         )
         live = LiveController(this)
         // 恢复长课次可能读取大量字幕，放到 IO 线程，避免拖慢冷启动首帧。
